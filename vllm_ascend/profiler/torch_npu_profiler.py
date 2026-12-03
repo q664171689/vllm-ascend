@@ -17,6 +17,7 @@
 #
 
 from contextlib import suppress
+from time import time_ns
 from typing import Any
 
 import torch_npu
@@ -75,6 +76,30 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
                 worker_name=trace_name,
             ),
         )
+
+    @property
+    def session_active(self) -> bool:
+        return self._active
+
+    @classmethod
+    def for_scheduled_step(cls, config, scheduler_output, rank_suffix):
+        """Construct a fresh native capture for one real scheduler batch."""
+        cached = scheduler_output.scheduled_cached_reqs
+        new = {req.req_id: req for req in scheduler_output.scheduled_new_reqs}
+        phases = set()
+        for req_id, count in scheduler_output.num_scheduled_tokens.items():
+            if count <= 0:
+                continue
+            if req_id in new:
+                req = new[req_id]
+                prefill = req.num_computed_tokens < req.prompt_len
+            else:
+                prefill = cached.is_context_phase(req_id)
+            phases.add("prefill" if prefill else "decode")
+        if not phases:
+            return None
+        phase = "mixed" if len(phases) == 2 else phases.pop()
+        return cls._create_profiler(config, f"{phase}_{time_ns()}_{rank_suffix}")
 
     def _start(self) -> None:
         self.profiler.start()

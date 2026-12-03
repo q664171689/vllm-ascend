@@ -228,6 +228,9 @@ class NPUWorker(WorkerBase):
         # Profiler is lazily initialized on first profile(is_start=True) call (RFC #6954)
         self.profiler_config = vllm_config.profiler_config
         self.profiler: TorchNPUProfilerWrapper | None = None
+        self._auto_profile_rank: str | None = None
+        self._auto_capture: Any = None
+        self._auto_captures_remaining: int | None = None
         self.npugraph_memory_bytes = 0
         # Buffers and parameters saved before sleep.
         self._sleep_saved_buffers: dict[str, torch.Tensor] = {}
@@ -475,6 +478,7 @@ class NPUWorker(WorkerBase):
         if ensure_ec_transfer_shutdown is not None:
             ensure_ec_transfer_shutdown()
 
+        self._finish_auto_capture()
         if self.profiler is not None:
             self.profiler.shutdown()
 
@@ -935,7 +939,33 @@ class NPUWorker(WorkerBase):
         if self.profiler is not None:
             self.profiler.step()
 
-        output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+        if self._auto_capture is not None and forward_pass:
+            self._finish_auto_capture()
+        if forward_pass and self._auto_profile_rank is not None and self._auto_captures_remaining != 0:
+            try:
+                capture = TorchNPUProfilerWrapper.for_scheduled_step(
+                    self.profiler_config, scheduler_output, self._auto_profile_rank
+                )
+                if capture is not None:
+                    capture.start()
+                    self._auto_capture = capture
+                    if self._auto_captures_remaining is not None:
+                        self._auto_captures_remaining -= 1
+            except Exception:
+                self._auto_profile_rank = None
+                logger.exception("Disabling automatic profiling after capture setup failed")
+
+        try:
+            output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+        except BaseException:
+            self._finish_auto_capture()
+            raise
+        # The generation worker returns None when sample_tokens will complete
+        # this step (including speculative decoding). Other ranks flush here.
+        if self._auto_capture is not None and (
+            output is not None or not get_pp_group().is_last_rank or self.model_runner.is_pooling_model
+        ):
+            self._finish_auto_capture()
         if self.use_v2_model_runner and self.model_runner.is_pooling_model and output is None:
             output = self.model_runner.pool()  # type: ignore
         if isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput, NoneType)):
@@ -973,7 +1003,11 @@ class NPUWorker(WorkerBase):
 
     @torch.inference_mode()
     def sample_tokens(self, grammar_output: "GrammarOutput") -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        output = self.model_runner.sample_tokens(grammar_output)
+        try:
+            output = self.model_runner.sample_tokens(grammar_output)
+        finally:
+            if self._auto_capture is not None:
+                self._finish_auto_capture()
         _attach_profiling_chunk_execution_time(
             self.model_runner.ascend_config.scheduler_config.profiling_chunk_config,
             self.model_runner,
@@ -1387,6 +1421,35 @@ class NPUWorker(WorkerBase):
         if should_init_kv_zeroer and hasattr(self.model_runner, "_init_kv_zero_meta"):
             self.model_runner._init_kv_zero_meta()
 
+    def _finish_auto_capture(self) -> None:
+        capture, self._auto_capture = self._auto_capture, None
+        if capture is not None:
+            try:
+                capture.stop()
+            except Exception:
+                self._auto_profile_rank = None
+                logger.exception("Disabling automatic profiling after trace export failed")
+
+    def set_auto_profile(self, enabled: bool, max_captures: int = 0) -> None:
+        if not enabled:
+            self._auto_profile_rank = None
+            self._finish_auto_capture()
+            return
+        if self._auto_profile_rank is not None:
+            return
+        if self.profiler_config is None or self.profiler_config.profiler != "torch":
+            raise ValueError("Automatic NPU profiling requires --profiler-config.profiler=torch")
+        if get_ascend_config().msmonitor_use_daemon:
+            raise ValueError("Automatic NPU profiling conflicts with msmonitor_use_daemon")
+        if self.profiler is not None and self.profiler.session_active:
+            raise ValueError("Finish the manual profile before enabling automatic capture")
+        from vllm.distributed.utils import get_worker_rank_suffix
+
+        if max_captures < 0:
+            raise ValueError("max_captures must be nonnegative")
+        self._auto_captures_remaining = max_captures or None
+        self._auto_profile_rank = get_worker_rank_suffix(global_rank=self.rank)
+
     def profile(
         self,
         is_start: bool = True,
@@ -1406,6 +1469,7 @@ class NPUWorker(WorkerBase):
             )
 
         if is_start:
+            self.set_auto_profile(False)
             from vllm.distributed.utils import get_worker_rank_suffix
 
             rank_suffix = get_worker_rank_suffix(global_rank=self.rank)

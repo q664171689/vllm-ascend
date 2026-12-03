@@ -1,0 +1,191 @@
+diff --git a/vllm/config/model.py b/vllm/config/model.py
+index 87759f46061bc1d7000953aae5c2e620c6a6a667..3697685443a65cefcb3747ed3b3e83049f31699a 100644
+--- a/vllm/config/model.py
++++ b/vllm/config/model.py
+@@ -501,6 +501,9 @@ class ModelConfig:
+         from vllm.config.utils import get_hash_factors, hash_factors
+
+         factors = get_hash_factors(self, ignored_factors)
++        depth = getattr(self.hf_text_config, "_qwen35_main_layer_limit", None)
++        if depth is not None:
++            factors["qwen35_main_layers"] = depth
+
+         # NOTE: For some models (e.g, Qwen3-VL), whether the MM code path is enabled
+         # affects the computation graph of the language model, therefore we add it
+@@ -680,6 +683,25 @@ class ModelConfig:
+         if dict_overrides:
+             self._apply_dict_overrides(hf_config, dict_overrides)
+         self.hf_text_config = get_hf_text_config(self.hf_config)
++        layer_limit = envs.VLLM_QWEN35_MAIN_LAYERS
++        if layer_limit is not None and self.hf_config.model_type in {
++            "qwen3_5_moe",
++            "qwen3_5_moe_text",
++        }:
++            text = self.hf_text_config
++            full_depth = text.num_hidden_layers
++            if not layer_limit.isascii() or not layer_limit.isdecimal() or not (
++                1 <= int(layer_limit) <= full_depth
++            ):
++                raise ValueError(f"VLLM_QWEN35_MAIN_LAYERS must be 1..{full_depth}")
++            depth = int(layer_limit)
++            if depth < full_depth:
++                text.num_hidden_layers = depth
++                text.layer_types = text.layer_types[:depth]
++                text._qwen35_main_layer_limit = depth
++                logger.info(
++                    "Loading the first %d of %d Qwen3.5 main layers", depth, full_depth
++                )
+         self.model_arch_config = self.get_model_arch_config()
+         self.attention_chunk_size = getattr(
+             self.hf_text_config, "attention_chunk_size", None
+diff --git a/vllm/entrypoints/serve/profile/api_router.py b/vllm/entrypoints/serve/profile/api_router.py
+index 2051da2b1d2ad7bd07f920d172dffb8d57c10cd6..b9ec5189d5c7428a8222aae75b94285880da72c7 100644
+--- a/vllm/entrypoints/serve/profile/api_router.py
++++ b/vllm/entrypoints/serve/profile/api_router.py
+@@ -4,8 +4,9 @@
+
+ from fastapi import APIRouter, FastAPI, Request
+ from fastapi.responses import Response
+-from pydantic import BaseModel, ConfigDict
++from pydantic import BaseModel, ConfigDict, Field
+
++from vllm import envs
+ from vllm.config import ProfilerConfig
+ from vllm.engine.protocol import EngineClient
+ from vllm.logger import init_logger
+@@ -13,6 +14,7 @@ from vllm.logger import init_logger
+ logger = init_logger(__name__)
+
+ router = APIRouter()
++auto_router = APIRouter()
+
+
+ class StartProfileRequest(BaseModel):
+@@ -28,10 +30,28 @@ class StartProfileRequest(BaseModel):
+     max_iterations: int | None = None
+
+
++class AutoProfileRequest(BaseModel):
++    model_config = ConfigDict(extra="forbid", strict=True)
++
++    enabled: bool
++    max_captures: int | None = Field(default=None, ge=0)
++
++
+ def engine_client(request: Request) -> EngineClient:
+     return request.app.state.engine_client
+
+
++@auto_router.post("/auto_profile")
++async def auto_profile(raw_request: Request, settings: AutoProfileRequest):
++    limit = settings.max_captures
++    if limit is None:
++        limit = envs.VLLM_AUTO_PROFILE_MAX_CAPTURES
++    await engine_client(raw_request).collective_rpc(
++        "set_auto_profile", args=(settings.enabled, limit)
++    )
++    return {"enabled": settings.enabled}
++
++
+ @router.post("/start_profile")
+ async def start_profile(
+     raw_request: Request, profile_request: StartProfileRequest | None = None
+@@ -63,3 +83,7 @@ def attach_router(app: FastAPI):
+             profiler_config.profiler,
+         )
+         app.include_router(router)
++        from vllm.platforms import current_platform
++
++        if profiler_config.profiler == "torch" and current_platform.device_type == "npu":
++            app.include_router(auto_router)
+diff --git a/vllm/envs.py b/vllm/envs.py
+index a2b46030772f3845009fd837b5b55f6df1d11641..5e701dd94d99f725d8ee2f0e7ddaa49f26ff5d10 100755
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -30,6 +30,8 @@ if TYPE_CHECKING:
+     S3_ACCESS_KEY_ID: str | None = None
+     S3_SECRET_ACCESS_KEY: str | None = None
+     S3_ENDPOINT_URL: str | None = None
++    VLLM_AUTO_PROFILE_MAX_CAPTURES: int = 0
++    VLLM_QWEN35_MAIN_LAYERS: str | None = None
+     VLLM_MODEL_REDIRECT_PATH: str | None = None
+     VLLM_CACHE_ROOT: str = os.path.expanduser("~/.cache/vllm")
+     VLLM_CONFIG_ROOT: str = os.path.expanduser("~/.config/vllm")
+@@ -349,6 +351,13 @@ def get_default_config_root():
+     )
+
+
++def get_auto_profile_max_captures() -> int:
++    value = os.getenv("VLLM_AUTO_PROFILE_MAX_CAPTURES", "0")
++    if not value.isascii() or not value.isdecimal():
++        raise ValueError("VLLM_AUTO_PROFILE_MAX_CAPTURES must be a nonnegative integer")
++    return int(value)
++
++
+ def maybe_convert_int(value: str | None) -> int | None:
+     if value is None:
+         return None
+@@ -1562,6 +1571,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "VLLM_RAY_EXTRA_ENV_VARS_TO_COPY": lambda: os.getenv(
+         "VLLM_RAY_EXTRA_ENV_VARS_TO_COPY", ""
+     ),
++    # Per worker and enable cycle, shared across inference phases. Zero is unlimited.
++    "VLLM_AUTO_PROFILE_MAX_CAPTURES": get_auto_profile_max_captures,
++    # Optional main-model depth for Qwen3.5 MoE profiling.
++    "VLLM_QWEN35_MAIN_LAYERS": lambda: os.getenv("VLLM_QWEN35_MAIN_LAYERS"),
+     # Use model_redirect to redirect the model name to a local folder.
+     # `model_redirect` can be a json file mapping the model between
+     # repo_id and local folder:
+@@ -2377,6 +2390,9 @@ def compile_factors() -> dict[str, object]:
+         "VLLM_DP_MASTER_PORT",
+         "VLLM_NIXL_SIDE_CHANNEL_HOST",
+         "VLLM_RANDOMIZE_DP_DUMMY_INPUTS",
++        "VLLM_AUTO_PROFILE_MAX_CAPTURES",
++        # ModelConfig hashes the effective main-model depth.
++        "VLLM_QWEN35_MAIN_LAYERS",
+         "VLLM_MODEL_REDIRECT_PATH",
+         "VLLM_HOST_IP",
+         "VLLM_ELASTIC_EP_SCALE_UP_LAUNCH",
+diff --git a/vllm/model_executor/model_loader/default_loader.py b/vllm/model_executor/model_loader/default_loader.py
+index 07283e50279eba3740faec00c6403615cf495fa8..3b4b44db4aae1f6731cdc4850c87d9f8792c2684 100644
+--- a/vllm/model_executor/model_loader/default_loader.py
++++ b/vllm/model_executor/model_loader/default_loader.py
+@@ -5,6 +5,7 @@ from __future__ import annotations
+ import dataclasses
+ import glob
+ import os
++import re
+ import time
+ from collections.abc import Callable, Generator, Iterable
+ from typing import TYPE_CHECKING, cast
+@@ -377,7 +378,29 @@ class DefaultModelLoader(BaseModelLoader):
+             allow_patterns_overrides=getattr(model, "allow_patterns_overrides", None),
+             is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
+         )
+-        yield from self._get_weights_iterator(primary_weights)
++        depth = getattr(model_config.hf_text_config, "_qwen35_main_layer_limit", None)
++        if depth is None:
++            yield from self._get_weights_iterator(primary_weights)
++        else:
++            # Only the language backbone is truncated. Vision, embeddings, the
++            # output head, and the separate mtp.* checkpoint subtree remain valid.
++            layer_name = re.compile(
++                r"^(?:model\.language_model|language_model\.model|model)\.layers\.(\d+)\."
++            )
++            unused = primary_weights.is_unused_weight
++
++            def skip_weight(name: str) -> bool:
++                match = layer_name.match(name)
++                if match and int(match[1]) >= depth:
++                    return True
++                return unused(name) if unused is not None else False
++
++            primary_weights.is_unused_weight = skip_weight
++            yield from (
++                (name, weight)
++                for name, weight in self._get_weights_iterator(primary_weights)
++                if not skip_weight(name)
++            )
+
+         secondary_weights = cast(
+             Iterable[DefaultModelLoader.Source],
