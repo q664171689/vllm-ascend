@@ -31,6 +31,7 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.logger import logger
+from vllm.model_executor.layers.attention import Attention
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
@@ -103,6 +104,7 @@ from vllm_ascend.observability.runtime_guard.hooks import (
 )
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
+from vllm_ascend.profiler.attention_lengths import ACTIVE_AUDIT
 from vllm_ascend.utils import (
     enable_sp,
     is_c8_mxfp_kv_quant,
@@ -840,6 +842,22 @@ class NPUModelRunner(GPUModelRunner):
                 "scheduled locally — a request sent directly to the decode node)."
             )
 
+    def prepare_attention_audit(self, audit):
+        """Inventory the full-attention layers before starting the profiler."""
+        draft_layers = getattr(self.speculator, "draft_attn_layer_names", ()) or ()
+        layers = self.compilation_config.static_forward_context
+        audit.main_layers = {
+            name
+            for groups in self.attn_groups
+            for group in groups
+            for name in group.layer_names
+            if name not in draft_layers and isinstance(layers.get(name), Attention)
+        }
+        audit.draft_layers = set(draft_layers)
+        audit.rounds = None if self.speculator is not None else 0
+        if self.pcp_manager is not None or self.vllm_config.parallel_config.decode_context_parallel_size > 1:
+            audit.errors.append("Context-parallel request-row mapping is unsupported")
+
     def _prepare_inputs_impl(
         self,
         scheduler_output: SchedulerOutput,
@@ -881,6 +899,10 @@ class NPUModelRunner(GPUModelRunner):
         assert num_tokens > 0
 
         req_ids = batch_req_state.req_ids
+        if (audit := ACTIVE_AUDIT.get()) is not None:
+            if audit.main_ids:
+                audit.errors.append("Multiple runner batches in one capture")
+            audit.main_ids = tuple(req_ids)
 
         self._update_seq_lens_cpu(scheduler_output, req_ids)
 

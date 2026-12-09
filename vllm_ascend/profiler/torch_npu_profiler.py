@@ -16,14 +16,19 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import json
 from contextlib import suppress
+from itertools import groupby
+from time import time_ns
 from typing import Any
 
 import torch_npu
 from vllm.config import ProfilerConfig
+from vllm.logger import logger
 from vllm.profiler.wrapper import WorkerProfiler
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.profiler.attention_lengths import AttentionLengths, AuditedProfile
 
 
 class TorchNPUProfilerWrapper(WorkerProfiler):
@@ -75,6 +80,59 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
                 worker_name=trace_name,
             ),
         )
+
+    @property
+    def session_active(self) -> bool:
+        return self._active
+
+    @classmethod
+    def for_scheduled_step(
+        cls,
+        config,
+        scheduler_output,
+        rank_suffix,
+        phase_filter=None,
+        batch_size=None,
+        shape=None,
+        verify_attention=False,
+    ):
+        """Construct a capture only for a nonempty batch matching the requested phase."""
+        cached = scheduler_output.scheduled_cached_reqs
+        new = {req.req_id: req for req in scheduler_output.scheduled_new_reqs}
+        scheduled = [(req_id, q) for req_id, q in scheduler_output.num_scheduled_tokens.items() if q > 0]
+        if not scheduled or (batch_size is not None and len(scheduled) != batch_size):
+            return None
+        phases = set()
+        for req_id, _ in scheduled:
+            if req_id in new:
+                req = new[req_id]
+                prefill = req.num_computed_tokens < req.prompt_len
+            else:
+                prefill = cached.is_context_phase(req_id)
+            phases.add("prefill" if prefill else "decode")
+        phase = "mixed" if len(phases) == 2 else phases.pop()
+        if phase_filter is not None and phase != phase_filter:
+            return None
+        context = dict(zip(cached.req_ids, cached.num_computed_tokens))
+        context.update((req_id, req.num_computed_tokens) for req_id, req in new.items())
+        drafts = scheduler_output.scheduled_spec_decode_tokens
+        dimensions = ((q, context[req_id], len(drafts.get(req_id, ()))) for req_id, q in scheduled)
+        observed = [
+            {"count": sum(1 for _ in group), "q": q, "context": ctx, "draft": draft}
+            for (q, ctx, draft), group in groupby(dimensions)
+        ]
+        if shape is not None and observed != shape:
+            return None
+        name = f"{phase}_{time_ns()}_{rank_suffix}"
+        replay = {"enabled": True, "phase": phase, "max_captures": 1, "shape": observed}
+        if verify_attention:
+            replay["verify_attention"] = True
+        logger.info("Auto-profile matched %s replay_json=%s", name, json.dumps(replay, separators=(",", ":")))
+        profiler = cls._create_profiler(config, name)
+        if verify_attention:
+            audit = AttentionLengths(name, rank_suffix, phase, observed, (rid for rid, _ in scheduled))
+            return AuditedProfile(profiler, audit, config.torch_profiler_dir)
+        return profiler
 
     def _start(self) -> None:
         self.profiler.start()

@@ -46,6 +46,7 @@ from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
 )
+from vllm_ascend.profiler.attention_lengths import ACTIVE_AUDIT
 from vllm_ascend.utils import use_updatable_graph
 from vllm_ascend.worker.v2.utils import communicator_switch
 
@@ -196,6 +197,8 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         self.update_stream.wait_stream(torch.npu.current_stream())
         ret = super().run_fullgraph(desc)
         graph.update(self.update_stream, resolved_tasks)
+        if (audit := ACTIVE_AUDIT.get()) is not None:
+            audit.graph(resolved_tasks, 0)
         return ret
 
     def capture(
