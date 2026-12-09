@@ -139,3 +139,46 @@ def test_replay_shape_on_second_worker(monkeypatch):
         is create.return_value
     )
     assert create.call_count == 2
+
+
+def test_attention_sidecar_tracks_execute_and_sample(auto_profile_worker, tmp_path):
+    from vllm_ascend.profiler.attention_lengths import ACTIVE_AUDIT
+
+    worker, step, captures = auto_profile_worker
+    worker.use_v2_model_runner = True
+    worker.profiler_config.torch_profiler_dir = str(tmp_path)
+    worker.model_runner.prepare_attention_audit.side_effect = lambda audit: audit.main_layers.add("main")
+
+    def execute(*args):
+        audit = ACTIVE_AUDIT.get()
+        assert audit is not None
+        audit.main_ids = ("c",)
+        audit.record(
+            "main",
+            0,
+            {"actual_seq_lengths": [4], "actual_seq_lengths_kv": [20], "input_layout": "TND", "block_table": True},
+            "eager",
+        )
+
+    def sample(*args):
+        audit = ACTIVE_AUDIT.get()
+        assert audit is not None and len(audit.events) == 1
+        audit.draft_layers = {"mtp"}
+        audit.draft_batch(["c"], 1)
+        audit.record(
+            "mtp",
+            1,
+            {"actual_seq_lengths": [4], "actual_seq_lengths_kv": [20], "input_layout": "TND", "block_table": True},
+            "eager",
+        )
+
+    worker.model_runner.execute_model.side_effect = execute
+    worker.model_runner.sample_tokens.side_effect = sample
+    worker.set_auto_profile(True, 1, phase="decode", verify_attention=True)
+    step(cached_outputs=2)
+    assert ACTIVE_AUDIT.get() is None
+    [path] = list(tmp_path.glob("*.attention.json"))
+    doc = json.loads(path.read_text())
+    assert doc["trace"] + ".attention.json" == path.name
+    assert doc["errors"] == [] and [c["round"] for c in doc["calls"]] == [0, 1]
+    captures[0][1].stop.assert_called_once_with()

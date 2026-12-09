@@ -1,6 +1,6 @@
 pr: 1
 entries:
   - category: feature
-    text: Added opt-in, per-worker profiling with phase, batch size and scheduler shape filters for capturing comparable inference steps across machines. The companion vLLM patch also supports profiling a reduced Qwen3.5 MoE backbone with MTP.
+    text: Added opt-in, per-worker profiling with phase, batch size and scheduler shape filters for capturing comparable inference steps across machines. Optional verification records per-request FIA Q/KV lengths for the target and MTP rounds alongside the trace for cross-machine comparison. The companion vLLM patch also supports profiling a reduced Qwen3.5 MoE backbone with MTP.
     model: Qwen3.5 MoE
     hardware: [A6]

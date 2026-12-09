@@ -28,6 +28,7 @@ from vllm.logger import logger
 from vllm.profiler.wrapper import WorkerProfiler
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.profiler.attention_lengths import AttentionLengths, AuditedProfile
 
 
 class TorchNPUProfilerWrapper(WorkerProfiler):
@@ -85,7 +86,16 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
         return self._active
 
     @classmethod
-    def for_scheduled_step(cls, config, scheduler_output, rank_suffix, phase_filter=None, batch_size=None, shape=None):
+    def for_scheduled_step(
+        cls,
+        config,
+        scheduler_output,
+        rank_suffix,
+        phase_filter=None,
+        batch_size=None,
+        shape=None,
+        verify_attention=False,
+    ):
         """Construct a capture only for a nonempty batch matching the requested phase."""
         cached = scheduler_output.scheduled_cached_reqs
         new = {req.req_id: req for req in scheduler_output.scheduled_new_reqs}
@@ -115,8 +125,14 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
             return None
         name = f"{phase}_{time_ns()}_{rank_suffix}"
         replay = {"enabled": True, "phase": phase, "max_captures": 1, "shape": observed}
+        if verify_attention:
+            replay["verify_attention"] = True
         logger.info("Auto-profile matched %s replay_json=%s", name, json.dumps(replay, separators=(",", ":")))
-        return cls._create_profiler(config, name)
+        profiler = cls._create_profiler(config, name)
+        if verify_attention:
+            audit = AttentionLengths(name, rank_suffix, phase, observed, (rid for rid, _ in scheduled))
+            return AuditedProfile(profiler, audit, config.torch_profiler_dir)
+        return profiler
 
     def _start(self) -> None:
         self.profiler.start()

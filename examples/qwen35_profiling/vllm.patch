@@ -39,7 +39,7 @@ index 87759f46061bc1d7000953aae5c2e620c6a6a667..3697685443a65cefcb3747ed3b3e8304
          self.attention_chunk_size = getattr(
              self.hf_text_config, "attention_chunk_size", None
 diff --git a/vllm/entrypoints/serve/profile/api_router.py b/vllm/entrypoints/serve/profile/api_router.py
-index 2051da2b1d2ad7bd07f920d172dffb8d57c10cd6..b23bb95e6b206fbc39d133b5f5b7f2fc76136b40 100644
+index 2051da2b1d2ad7bd07f920d172dffb8d57c10cd6..554ba7725df850ef147ec94410e57a528d767472 100644
 --- a/vllm/entrypoints/serve/profile/api_router.py
 +++ b/vllm/entrypoints/serve/profile/api_router.py
 @@ -2,10 +2,13 @@
@@ -65,7 +65,7 @@ index 2051da2b1d2ad7bd07f920d172dffb8d57c10cd6..b23bb95e6b206fbc39d133b5f5b7f2fc
 
 
  class StartProfileRequest(BaseModel):
-@@ -28,10 +32,62 @@ class StartProfileRequest(BaseModel):
+@@ -28,10 +32,63 @@ class StartProfileRequest(BaseModel):
      max_iterations: int | None = None
 
 
@@ -85,6 +85,7 @@ index 2051da2b1d2ad7bd07f920d172dffb8d57c10cd6..b23bb95e6b206fbc39d133b5f5b7f2fc
 +
 +    enabled: bool
 +    max_captures: int | None = Field(default=None, ge=0)
++    verify_attention: bool | None = None
 +    phase: Literal["prefill", "decode", "mixed"] | None = None
 +    batch_size: int | None = Field(default=None, gt=0)
 +    shape: list[ProfileShapeGroup] | None = Field(default=None, min_length=1)
@@ -117,7 +118,7 @@ index 2051da2b1d2ad7bd07f920d172dffb8d57c10cd6..b23bb95e6b206fbc39d133b5f5b7f2fc
 +    if limit is None:
 +        limit = envs.VLLM_AUTO_PROFILE_MAX_CAPTURES
 +    filters = settings.model_dump(
-+        include={"phase", "batch_size", "shape"}, exclude_none=True
++        include={"phase", "batch_size", "shape", "verify_attention"}, exclude_none=True
 +    )
 +    await engine_client(raw_request).collective_rpc(
 +        "set_auto_profile", args=(settings.enabled, limit), kwargs=filters
@@ -128,7 +129,7 @@ index 2051da2b1d2ad7bd07f920d172dffb8d57c10cd6..b23bb95e6b206fbc39d133b5f5b7f2fc
  @router.post("/start_profile")
  async def start_profile(
      raw_request: Request, profile_request: StartProfileRequest | None = None
-@@ -63,3 +119,10 @@ def attach_router(app: FastAPI):
+@@ -63,3 +120,10 @@ def attach_router(app: FastAPI):
              profiler_config.profiler,
          )
          app.include_router(router)

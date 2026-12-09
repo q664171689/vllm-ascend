@@ -71,3 +71,55 @@ After the last allowed capture, inference continues. To change the phase or rear
 curl -fsS http://127.0.0.1:8000/auto_profile \
   -H 'Content-Type: application/json' -d '{"enabled":false}'
 ```
+
+### Verify the attention actually executed on machines A and B
+
+1. On A, arm a single trace with length verification. Use `prefill` in place
+   of `decode` to check a prompt step.
+
+   ```bash
+   curl -fsS http://127.0.0.1:8000/auto_profile -H 'Content-Type: application/json' \
+     -d '{"enabled":true,"phase":"decode","batch_size":4,"max_captures":1,"verify_attention":true}'
+   ```
+
+2. Send the workload with a unique, repeatable client `request_id` per request
+   (e.g. `"request_id":"case-0001"` in a completions request). Repeat the
+   same IDs and token inputs on B. Arm B first with A's logged `replay_json`,
+   which carries the verification flag and scheduler shape.
+3. Copy the two **matching-rank** `<trace_name>.attention.json` files from
+   each server's configured profiler directory. Each file accompanies the
+   trace with the same worker name. Run the comparison on either machine:
+
+   ```bash
+   python examples/qwen35_profiling/compare_attention.py A.attention.json B.attention.json --strip-vllm-suffix --all
+   ```
+
+   The pinned vLLM version can append eight random hex digits to each client
+   ID. Use `--strip-vllm-suffix` for that configuration. Omit it when the
+   complete IDs already match. For independently named requests, supply
+   `--id-map map.json` containing a one-to-one JSON mapping from A's worker
+   IDs to B's worker IDs, based on your workload. Duplicate or unmapped
+   identities cannot establish a match. `--all` prints matching rows too.
+
+Each row compares one request in one full-attention layer. `main` is the
+target forward, including verification tokens. `mtp_1` is the first draft
+forward and `mtp_2` onwards are subsequent draft forwards in that same
+worker step. A prefill trace may include draft work when MTP executes.
+Q is the number of query positions passed to FIA for that request. KV is
+the key length supplied to FIA, including the current query positions for
+causal self-attention. Values can include speculative verification
+positions. Cache pool dimensions and trailing graph padding are excluded.
+
+Exit status 0 (`MATCH`) requires identical Q/KV for every real request,
+expected full-attention layer and round. Status 1 (`MISMATCH`) prints the
+differing values. Status 2 (`INCONCLUSIVE`) explains missing evidence or
+unpairable inputs. Repeat for each rank you intend to compare. Matching
+lengths do not establish equal MoE routing, kernel implementation or timing.
+
+Coverage is the Qwen Model Runner V2 TND FIA path with host length arrays in
+eager dispatch or updatable ACL graph replay. Context-parallel shards,
+split or unsupported attention calls, device-only lengths and incomplete
+steps cannot yield a successful check. During a selected capture the
+recorder snapshots small host arrays. Normalization and JSON export run
+after the native profiler stops. Verification adds host work; it issues no
+new NPU operations, device reads or stream synchronizations.

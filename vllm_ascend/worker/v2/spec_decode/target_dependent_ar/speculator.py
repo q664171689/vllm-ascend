@@ -47,6 +47,7 @@ from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+from vllm_ascend.profiler.attention_lengths import ACTIVE_AUDIT
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
@@ -270,6 +271,11 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         generate_draft.
         """
         self.input_batch = input_batch
+        if (audit := ACTIVE_AUDIT.get()) is not None:
+            rounds = self.num_speculative_steps if num_speculative_tokens is None else num_speculative_tokens
+            audit.draft_batch(input_batch.req_ids[: input_batch.num_reqs], rounds)
+            if dummy_run or self.method not in ("mtp", "qwen3_5_mtp"):
+                audit.errors.append("Only real Qwen MTP forwards are supported")
         self._eplb_dummy_run = dummy_run
         # PCP can change the draft prefill token layout and uniform decode
         # shape. Negotiate its DP agreement instead of reusing the target's.
@@ -428,6 +434,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         then apply Ascend-specific attention-metadata updates required by the
         FIA operator."""
         # vLLM #60335 added `num_speculative_steps` on main.
+        if (audit := ACTIVE_AUDIT.get()) is not None:
+            audit.eager_round += 1
         super()._generate_draft(
             num_reqs,
             num_tokens_padded,

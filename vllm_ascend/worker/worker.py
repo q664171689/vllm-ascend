@@ -106,6 +106,7 @@ from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import g
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+from vllm_ascend.profiler.attention_lengths import AuditedProfile
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
     check_ascend_device_type,
@@ -228,6 +229,7 @@ class NPUWorker(WorkerBase):
         # Profiler is lazily initialized on first profile(is_start=True) call (RFC #6954)
         self.profiler_config = vllm_config.profiler_config
         self.profiler: TorchNPUProfilerWrapper | None = None
+        self._auto_verify_attention = False
         self._auto_profile_rank: str | None = None
         self._auto_profile_phase: str | None = None
         self._auto_profile_batch_size: int | None = None
@@ -953,8 +955,11 @@ class NPUWorker(WorkerBase):
                     self._auto_profile_phase,
                     self._auto_profile_batch_size,
                     self._auto_profile_shape,
+                    self._auto_verify_attention,
                 )
                 if capture is not None:
+                    if isinstance(capture, AuditedProfile):
+                        self.model_runner.prepare_attention_audit(capture.audit)
                     capture.start()
                     self._auto_capture = capture
                     if self._auto_captures_remaining is not None:
@@ -964,7 +969,10 @@ class NPUWorker(WorkerBase):
                 logger.exception("Disabling automatic profiling after capture setup failed")
 
         try:
-            output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+            with (
+                self._auto_capture.audit.activate() if isinstance(self._auto_capture, AuditedProfile) else nullcontext()
+            ):
+                output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
         except BaseException:
             self._finish_auto_capture()
             raise
@@ -973,7 +981,7 @@ class NPUWorker(WorkerBase):
         if self._auto_capture is not None and (
             output is not None or not get_pp_group().is_last_rank or self.model_runner.is_pooling_model
         ):
-            self._finish_auto_capture()
+            self._finish_auto_capture(completed=True)
         if self.use_v2_model_runner and self.model_runner.is_pooling_model and output is None:
             output = self.model_runner.pool()  # type: ignore
         if isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput, NoneType)):
@@ -1012,10 +1020,15 @@ class NPUWorker(WorkerBase):
     @torch.inference_mode()
     def sample_tokens(self, grammar_output: "GrammarOutput") -> ModelRunnerOutput | AsyncModelRunnerOutput:
         try:
-            output = self.model_runner.sample_tokens(grammar_output)
-        finally:
-            if self._auto_capture is not None:
-                self._finish_auto_capture()
+            with (
+                self._auto_capture.audit.activate() if isinstance(self._auto_capture, AuditedProfile) else nullcontext()
+            ):
+                output = self.model_runner.sample_tokens(grammar_output)
+        except BaseException:
+            self._finish_auto_capture()
+            raise
+        if self._auto_capture is not None:
+            self._finish_auto_capture(completed=True)
         _attach_profiling_chunk_execution_time(
             self.model_runner.ascend_config.scheduler_config.profiling_chunk_config,
             self.model_runner,
@@ -1429,11 +1442,14 @@ class NPUWorker(WorkerBase):
         if should_init_kv_zeroer and hasattr(self.model_runner, "_init_kv_zero_meta"):
             self.model_runner._init_kv_zero_meta()
 
-    def _finish_auto_capture(self) -> None:
+    def _finish_auto_capture(self, completed: bool = False) -> None:
         capture, self._auto_capture = self._auto_capture, None
         if capture is not None:
             try:
-                capture.stop()
+                if isinstance(capture, AuditedProfile):
+                    capture.stop(completed)
+                else:
+                    capture.stop()
             except Exception:
                 self._auto_profile_rank = None
                 logger.exception("Disabling automatic profiling after trace export failed")
@@ -1445,6 +1461,7 @@ class NPUWorker(WorkerBase):
         phase: str | None = None,
         batch_size: int | None = None,
         shape: list[dict[str, int]] | None = None,
+        verify_attention: bool = False,
     ) -> None:
         if not enabled:
             self._auto_profile_rank = None
@@ -1464,6 +1481,9 @@ class NPUWorker(WorkerBase):
             raise ValueError("max_captures must be nonnegative")
         if phase not in (None, "prefill", "decode", "mixed"):
             raise ValueError("phase must be prefill, decode or mixed")
+        if verify_attention and not self.use_v2_model_runner:
+            raise ValueError("Attention length verification requires Model Runner V2")
+        self._auto_verify_attention = verify_attention
         self._auto_profile_phase = phase
         self._auto_profile_batch_size = batch_size
         self._auto_profile_shape = shape

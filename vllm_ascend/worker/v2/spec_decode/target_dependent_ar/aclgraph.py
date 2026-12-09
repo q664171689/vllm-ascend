@@ -32,6 +32,7 @@ from vllm_ascend.compilation.updatable_graph import (
     SharedSource,
     UpdatableGraph,
 )
+from vllm_ascend.profiler.attention_lengths import ACTIVE_AUDIT
 from vllm_ascend.utils import use_updatable_graph
 from vllm_ascend.worker.v2.aclgraph_utils import (
     collect_sorted_captured_token_sizes,
@@ -236,4 +237,6 @@ class AutoRegressiveAclGraphManager(SpeculatorCudaGraphManager):
         self.update_stream.wait_stream(torch.npu.current_stream())
         ret = super().run_fullgraph(desc)
         graph.update(self.update_stream, resolved_tasks)
+        if (audit := ACTIVE_AUDIT.get()) is not None:
+            audit.graph(resolved_tasks, 1 if self.is_draft_model_prefill else 2)
         return ret

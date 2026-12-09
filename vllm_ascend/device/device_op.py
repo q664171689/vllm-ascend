@@ -33,6 +33,7 @@ from vllm_ascend.ops.lightning_indexer_v2 import lightning_indexer_v2, lightning
 from vllm_ascend.ops.triton.fla.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd_kernel
 from vllm_ascend.ops.triton.fla.solve_tril import solve_tril_16x16_kernel
 from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
+from vllm_ascend.profiler.attention_lengths import ACTIVE_AUDIT
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import QUANT_DTYPES, get_dynamic_mx_quant_scale_alg
 
@@ -206,6 +207,7 @@ class BaseDeviceAdaptor:
         head_size: int,
         scale: float,
         is_prefill_no_cache: bool,
+        layer_name: str | None = None,
         **kwargs,
     ):
         # TODO: Remove this fallback when A2/A3 FIA TND supports Gemma4's
@@ -231,6 +233,8 @@ class BaseDeviceAdaptor:
             key = key.contiguous()
             value = value.contiguous()
 
+        if (audit := ACTIVE_AUDIT.get()) is not None:
+            audit.record(layer_name, audit.eager_round, kwargs, "eager")
         return torch_npu.npu_fused_infer_attention_score(
             query=query,
             key=key,
@@ -1107,12 +1111,15 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         head_size: int,
         scale: float,
         is_prefill_no_cache: bool,
+        layer_name: str | None = None,
         **kwargs,
     ):
         if kwargs.get("block_table") is None:
             key = key.contiguous()
             value = value.contiguous()
 
+        if (audit := ACTIVE_AUDIT.get()) is not None:
+            audit.record(layer_name, audit.eager_round, kwargs, "eager")
         return torch_npu.npu_fused_infer_attention_score(
             query=query,
             key=key,

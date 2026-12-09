@@ -1068,6 +1068,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                         query, key, value, key, passed_value, block_size, block_table, attn_metadata, output
                     )
                 attn_output, _ = DeviceOperator.npu_fused_infer_attention_score(
+                    layer_name=self._layer_name,
                     query=query,
                     key=key,
                     value=value,
