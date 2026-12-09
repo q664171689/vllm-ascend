@@ -16,12 +16,15 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import json
 from contextlib import suppress
+from itertools import groupby
 from time import time_ns
 from typing import Any
 
 import torch_npu
 from vllm.config import ProfilerConfig
+from vllm.logger import logger
 from vllm.profiler.wrapper import WorkerProfiler
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -82,24 +85,38 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
         return self._active
 
     @classmethod
-    def for_scheduled_step(cls, config, scheduler_output, rank_suffix):
-        """Construct a fresh native capture for one real scheduler batch."""
+    def for_scheduled_step(cls, config, scheduler_output, rank_suffix, phase_filter=None, batch_size=None, shape=None):
+        """Construct a capture only for a nonempty batch matching the requested phase."""
         cached = scheduler_output.scheduled_cached_reqs
         new = {req.req_id: req for req in scheduler_output.scheduled_new_reqs}
+        scheduled = [(req_id, q) for req_id, q in scheduler_output.num_scheduled_tokens.items() if q > 0]
+        if not scheduled or (batch_size is not None and len(scheduled) != batch_size):
+            return None
         phases = set()
-        for req_id, count in scheduler_output.num_scheduled_tokens.items():
-            if count <= 0:
-                continue
+        for req_id, _ in scheduled:
             if req_id in new:
                 req = new[req_id]
                 prefill = req.num_computed_tokens < req.prompt_len
             else:
                 prefill = cached.is_context_phase(req_id)
             phases.add("prefill" if prefill else "decode")
-        if not phases:
-            return None
         phase = "mixed" if len(phases) == 2 else phases.pop()
-        return cls._create_profiler(config, f"{phase}_{time_ns()}_{rank_suffix}")
+        if phase_filter is not None and phase != phase_filter:
+            return None
+        context = dict(zip(cached.req_ids, cached.num_computed_tokens))
+        context.update((req_id, req.num_computed_tokens) for req_id, req in new.items())
+        drafts = scheduler_output.scheduled_spec_decode_tokens
+        dimensions = ((q, context[req_id], len(drafts.get(req_id, ()))) for req_id, q in scheduled)
+        observed = [
+            {"count": sum(1 for _ in group), "q": q, "context": ctx, "draft": draft}
+            for (q, ctx, draft), group in groupby(dimensions)
+        ]
+        if shape is not None and observed != shape:
+            return None
+        name = f"{phase}_{time_ns()}_{rank_suffix}"
+        replay = {"enabled": True, "phase": phase, "max_captures": 1, "shape": observed}
+        logger.info("Auto-profile matched %s replay_json=%s", name, json.dumps(replay, separators=(",", ":")))
+        return cls._create_profiler(config, name)
 
     def _start(self) -> None:
         self.profiler.start()

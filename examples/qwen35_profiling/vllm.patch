@@ -39,21 +39,25 @@ index 87759f46061bc1d7000953aae5c2e620c6a6a667..3697685443a65cefcb3747ed3b3e8304
          self.attention_chunk_size = getattr(
              self.hf_text_config, "attention_chunk_size", None
 diff --git a/vllm/entrypoints/serve/profile/api_router.py b/vllm/entrypoints/serve/profile/api_router.py
-index 2051da2b1d2ad7bd07f920d172dffb8d57c10cd6..b9ec5189d5c7428a8222aae75b94285880da72c7 100644
+index 2051da2b1d2ad7bd07f920d172dffb8d57c10cd6..b23bb95e6b206fbc39d133b5f5b7f2fc76136b40 100644
 --- a/vllm/entrypoints/serve/profile/api_router.py
 +++ b/vllm/entrypoints/serve/profile/api_router.py
-@@ -4,8 +4,9 @@
+@@ -2,10 +2,13 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+
++from typing import Literal
++
  from fastapi import APIRouter, FastAPI, Request
  from fastapi.responses import Response
 -from pydantic import BaseModel, ConfigDict
-+from pydantic import BaseModel, ConfigDict, Field
++from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 +from vllm import envs
  from vllm.config import ProfilerConfig
  from vllm.engine.protocol import EngineClient
  from vllm.logger import init_logger
-@@ -13,6 +14,7 @@ from vllm.logger import init_logger
+@@ -13,6 +16,7 @@ from vllm.logger import init_logger
  logger = init_logger(__name__)
 
  router = APIRouter()
@@ -61,15 +65,46 @@ index 2051da2b1d2ad7bd07f920d172dffb8d57c10cd6..b9ec5189d5c7428a8222aae75b942858
 
 
  class StartProfileRequest(BaseModel):
-@@ -28,10 +30,28 @@ class StartProfileRequest(BaseModel):
+@@ -28,10 +32,62 @@ class StartProfileRequest(BaseModel):
      max_iterations: int | None = None
 
 
++class ProfileShapeGroup(BaseModel):
++    """Consecutive scheduled requests with identical token dimensions."""
++
++    model_config = ConfigDict(extra="forbid", strict=True)
++
++    count: int = Field(gt=0)
++    q: int = Field(gt=0)
++    context: int = Field(ge=0)
++    draft: int = Field(ge=0)
++
++
 +class AutoProfileRequest(BaseModel):
 +    model_config = ConfigDict(extra="forbid", strict=True)
 +
 +    enabled: bool
 +    max_captures: int | None = Field(default=None, ge=0)
++    phase: Literal["prefill", "decode", "mixed"] | None = None
++    batch_size: int | None = Field(default=None, gt=0)
++    shape: list[ProfileShapeGroup] | None = Field(default=None, min_length=1)
++
++    @model_validator(mode="after")
++    def validate_shape(self):
++        if self.shape is not None:
++            if (
++                self.batch_size is not None
++                and sum(g.count for g in self.shape) != self.batch_size
++            ):
++                raise ValueError("batch_size must equal the sum of shape counts")
++            if any(g.draft > g.q for g in self.shape):
++                raise ValueError("draft cannot exceed q")
++            if any(
++                a.model_dump(exclude={"count"}) == b.model_dump(exclude={"count"})
++                for a, b in zip(self.shape, self.shape[1:])
++            ):
++                raise ValueError("combine adjacent identical shape groups using count")
++        return self
 +
 +
  def engine_client(request: Request) -> EngineClient:
@@ -81,8 +116,11 @@ index 2051da2b1d2ad7bd07f920d172dffb8d57c10cd6..b9ec5189d5c7428a8222aae75b942858
 +    limit = settings.max_captures
 +    if limit is None:
 +        limit = envs.VLLM_AUTO_PROFILE_MAX_CAPTURES
++    filters = settings.model_dump(
++        include={"phase", "batch_size", "shape"}, exclude_none=True
++    )
 +    await engine_client(raw_request).collective_rpc(
-+        "set_auto_profile", args=(settings.enabled, limit)
++        "set_auto_profile", args=(settings.enabled, limit), kwargs=filters
 +    )
 +    return {"enabled": settings.enabled}
 +
@@ -90,13 +128,16 @@ index 2051da2b1d2ad7bd07f920d172dffb8d57c10cd6..b9ec5189d5c7428a8222aae75b942858
  @router.post("/start_profile")
  async def start_profile(
      raw_request: Request, profile_request: StartProfileRequest | None = None
-@@ -63,3 +83,7 @@ def attach_router(app: FastAPI):
+@@ -63,3 +119,10 @@ def attach_router(app: FastAPI):
              profiler_config.profiler,
          )
          app.include_router(router)
 +        from vllm.platforms import current_platform
 +
-+        if profiler_config.profiler == "torch" and current_platform.device_type == "npu":
++        if (
++            profiler_config.profiler == "torch"
++            and current_platform.device_type == "npu"
++        ):
 +            app.include_router(auto_router)
 diff --git a/vllm/envs.py b/vllm/envs.py
 index a2b46030772f3845009fd837b5b55f6df1d11641..5e701dd94d99f725d8ee2f0e7ddaa49f26ff5d10 100755

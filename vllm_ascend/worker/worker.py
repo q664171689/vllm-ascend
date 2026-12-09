@@ -229,6 +229,9 @@ class NPUWorker(WorkerBase):
         self.profiler_config = vllm_config.profiler_config
         self.profiler: TorchNPUProfilerWrapper | None = None
         self._auto_profile_rank: str | None = None
+        self._auto_profile_phase: str | None = None
+        self._auto_profile_batch_size: int | None = None
+        self._auto_profile_shape: list[dict[str, int]] | None = None
         self._auto_capture: Any = None
         self._auto_captures_remaining: int | None = None
         self.npugraph_memory_bytes = 0
@@ -944,7 +947,12 @@ class NPUWorker(WorkerBase):
         if forward_pass and self._auto_profile_rank is not None and self._auto_captures_remaining != 0:
             try:
                 capture = TorchNPUProfilerWrapper.for_scheduled_step(
-                    self.profiler_config, scheduler_output, self._auto_profile_rank
+                    self.profiler_config,
+                    scheduler_output,
+                    self._auto_profile_rank,
+                    self._auto_profile_phase,
+                    self._auto_profile_batch_size,
+                    self._auto_profile_shape,
                 )
                 if capture is not None:
                     capture.start()
@@ -1430,7 +1438,14 @@ class NPUWorker(WorkerBase):
                 self._auto_profile_rank = None
                 logger.exception("Disabling automatic profiling after trace export failed")
 
-    def set_auto_profile(self, enabled: bool, max_captures: int = 0) -> None:
+    def set_auto_profile(
+        self,
+        enabled: bool,
+        max_captures: int = 0,
+        phase: str | None = None,
+        batch_size: int | None = None,
+        shape: list[dict[str, int]] | None = None,
+    ) -> None:
         if not enabled:
             self._auto_profile_rank = None
             self._finish_auto_capture()
@@ -1447,6 +1462,11 @@ class NPUWorker(WorkerBase):
 
         if max_captures < 0:
             raise ValueError("max_captures must be nonnegative")
+        if phase not in (None, "prefill", "decode", "mixed"):
+            raise ValueError("phase must be prefill, decode or mixed")
+        self._auto_profile_phase = phase
+        self._auto_profile_batch_size = batch_size
+        self._auto_profile_shape = shape
         self._auto_captures_remaining = max_captures or None
         self._auto_profile_rank = get_worker_rank_suffix(global_rank=self.rank)
 
