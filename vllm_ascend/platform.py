@@ -2251,6 +2251,26 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
     )
 
 
+def _dflash_fa3_dp_allowed(spec, parallel) -> bool:
+    """Select a backend at model load, never per rank's current request count."""
+    import os
+
+    if parallel.data_parallel_size == 1:
+        return True
+    if os.getenv("QWEN_DFLASH_MULTI_DP") != "1":
+        return False
+    draft = spec.draft_model_config
+    hf = getattr(draft, "hf_text_config", None) or getattr(draft, "hf_config", None)
+    # This snapshot's retired-page mask only handles the 2048-token SWA draft.
+    return (
+        getattr(hf, "head_dim", None) == 256
+        and getattr(hf, "num_key_value_heads", None) == 2
+        and getattr(hf, "sliding_window", None) == 2048
+        and getattr(hf, "num_hidden_layers", None) == 5
+        and tuple(getattr(hf, "layer_types", None) or ()) == ("sliding_attention",) * 5
+    )
+
+
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     """Select the optional FA3 backend for compatible target and draft layers."""
     profile = get_current_hardware_profile()
@@ -2296,7 +2316,8 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
             get_ascend_device_type() == AscendDeviceType.A3
             and not getattr(selector, "use_pcp", False)
             and parallel.pipeline_parallel_size == parallel.decode_context_parallel_size == 1
-            and parallel.prefill_context_parallel_size == parallel.data_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and _dflash_fa3_dp_allowed(spec, parallel)
             and config.cache_config.block_size == 128
             and _validate_fa3_common_constraints(config, selector)
         )

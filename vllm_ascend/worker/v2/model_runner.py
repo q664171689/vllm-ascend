@@ -1013,6 +1013,37 @@ class NPUModelRunner(GPUModelRunner):
         mask[num_tokens:].fill_(True)
         return mask
 
+    def _dflash_dp_shape_ok(self, desc, state, graph_num_reqs, padded_tokens) -> bool:
+        """Only reuse rank-local lengths for a uniform, already negotiated graph."""
+        if self.parallel_config.data_parallel_size == 1:
+            return state.num_tokens == padded_tokens == len(state.req_ids) * 8
+        if os.getenv("QWEN_DFLASH_MULTI_DP") != "1":
+            return False
+        live = len(state.req_ids)
+        capacity = graph_num_reqs if graph_num_reqs is not None else live
+        return (
+            0 < live <= capacity <= self.max_num_reqs
+            and self.speculative_config.num_speculative_tokens == 7
+            and self.parallel_config.prefill_context_parallel_size == 1
+            and getattr(desc, "num_ubatches", 1) == 1
+            and desc.uniform_token_count == 8
+            and state.num_tokens == live * 8
+            and desc.num_tokens == padded_tokens == capacity * 8
+            and not np.any(state.num_computed_prefill_tokens_np < state.prefill_len_np)
+            and np.all(state.num_scheduled_tokens == 8)
+        )
+
+    def _attach_dp_dflash_lengths(self, batch, device_lengths, live, capacity):
+        # prepare_pos_seq_lens zeroes the inactive device rows. Never look up a
+        # request slot for them, and never expose stale CPU buffer contents.
+        lengths = self.input_buffers.seq_lens_np[:live].tolist() + [0] * (capacity - live)
+        if os.getenv("QWEN_DFLASH_VERIFY_DP") == "1" and lengths != device_lengths[:capacity].tolist():
+            raise RuntimeError("DFlash DP length mismatch after rejection or graph padding")
+        batch._gap83_exact = lengths
+        if not getattr(self, "_dflash_dp_logged", False):
+            logger.info("DFlash DP local lengths: live=%d capacity=%d", live, capacity)
+            self._dflash_dp_logged = True
+
     def _refresh_dflash_lengths(self, req_ids: list[str]) -> None:
         slots = np.fromiter((self.req_states.req_id_to_index[i] for i in req_ids), dtype=np.intp)
         self.num_computed_tokens_event.synchronize()
@@ -1050,10 +1081,10 @@ class NPUModelRunner(GPUModelRunner):
             and self.speculative_config is not None and self.speculative_config.method == "dflash"
             and self.speculator is not None and self.pcp_manager is None
             and self.model_config.hf_text_config.model_type == "qwen3_5_moe_text"
-            and self.parallel_config.pipeline_parallel_size == self.parallel_config.data_parallel_size == 1
+            and self.parallel_config.pipeline_parallel_size == 1
             and self.parallel_config.decode_context_parallel_size == 1
             and self.adaptive_verification is None and batch_desc.cg_mode == CUDAGraphMode.FULL
-            and num_tokens == num_tokens_after_padding == len(req_ids) * 8
+            and self._dflash_dp_shape_ok(batch_desc, batch_req_state, graph_num_reqs, num_tokens_after_padding)
             and not batch_req_state.has_prefill and not self._can_skip_spec_cpu_length_sync()
             and set(req_ids) == set(scheduler_output.scheduled_cached_reqs.req_ids)
             and all(scheduler_output.num_scheduled_tokens[i] == 8
@@ -1261,6 +1292,7 @@ class NPUModelRunner(GPUModelRunner):
         # has no CPU length consumers in the intervening state-copy path.
         early_gdn = (
             defer_exact_host
+            and self.parallel_config.data_parallel_size == 1
             and os.getenv("QWEN_DFLASH_EARLY_GDN") == "1"
             and getattr(self.speculator, "_a3_dflash_fa3", False)
             and getattr(self.model_state, "supports_dflash_early_gdn", False)
@@ -1377,6 +1409,8 @@ class NPUModelRunner(GPUModelRunner):
                 batch._gap83_exact = exact
 
             input_batch._finish_dflash_lengths = finish_lengths
+        elif exact_host and self.parallel_config.data_parallel_size > 1:
+            self._attach_dp_dflash_lengths(input_batch, seq_lens, num_reqs, num_reqs_padded)
         elif exact_host and num_reqs == num_reqs_padded:
             current = self.input_buffers.seq_lens_np[:num_reqs].tolist()
             checked = getattr(self, "_gap83_checks", 0)
