@@ -24,6 +24,8 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
+import os
+
 import numpy as np
 import torch
 from vllm.compilation import breakable_cudagraph
@@ -1011,6 +1013,13 @@ class NPUModelRunner(GPUModelRunner):
         mask[num_tokens:].fill_(True)
         return mask
 
+    def _refresh_dflash_lengths(self, req_ids: list[str]) -> None:
+        slots = np.fromiter((self.req_states.req_id_to_index[i] for i in req_ids), dtype=np.intp)
+        self.num_computed_tokens_event.synchronize()
+        counts = self.num_computed_tokens_cpu.numpy()[slots]
+        self.req_states.num_computed_tokens_np[slots] = counts
+        self.input_buffers.seq_lens_np[: len(req_ids)] = counts + 8
+
     def _prepare_inputs_impl(
         self,
         scheduler_output: SchedulerOutput,
@@ -1036,7 +1045,26 @@ class NPUModelRunner(GPUModelRunner):
 
         req_ids = batch_req_state.req_ids
 
-        self._update_seq_lens_cpu(scheduler_output, req_ids)
+        exact_host = (
+            os.getenv("DFLASH_FAST_TARGET") == "1"
+            and self.speculative_config is not None and self.speculative_config.method == "dflash"
+            and self.speculator is not None and self.pcp_manager is None
+            and self.model_config.hf_text_config.model_type == "qwen3_5_moe_text"
+            and self.parallel_config.pipeline_parallel_size == self.parallel_config.data_parallel_size == 1
+            and self.parallel_config.decode_context_parallel_size == 1
+            and self.adaptive_verification is None and batch_desc.cg_mode == CUDAGraphMode.FULL
+            and num_tokens == num_tokens_after_padding == len(req_ids) * 8
+            and not batch_req_state.has_prefill and not self._can_skip_spec_cpu_length_sync()
+            and set(req_ids) == set(scheduler_output.scheduled_cached_reqs.req_ids)
+            and all(scheduler_output.num_scheduled_tokens[i] == 8
+                    and len(scheduler_output.scheduled_spec_decode_tokens.get(i, ())) == 7 for i in req_ids)
+        )
+        defer_exact_host = exact_host and os.getenv("QWEN_DFLASH_LATE_WAIT") == "1"
+        if exact_host:
+            if not defer_exact_host:
+                self._refresh_dflash_lengths(req_ids)
+        else:
+            self._update_seq_lens_cpu(scheduler_output, req_ids)
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
@@ -1052,14 +1080,15 @@ class NPUModelRunner(GPUModelRunner):
                 ],
                 dtype=np.int32,
             )
-        attn_state = build_attn_state(
-            self.vllm_config,
-            self.input_buffers.seq_lens_np,
-            num_reqs,
-            num_scheduled_tokens_np,
-            num_valid_tokens,
-            kv_cache_config=self.kv_cache_config,
-        )
+        if not defer_exact_host:
+            attn_state = build_attn_state(
+                self.vllm_config,
+                self.input_buffers.seq_lens_np,
+                num_reqs,
+                num_scheduled_tokens_np,
+                num_valid_tokens,
+                kv_cache_config=self.kv_cache_config,
+            )
 
         # Get the number of draft tokens for each request.
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
@@ -1224,15 +1253,56 @@ class NPUModelRunner(GPUModelRunner):
             self.model_state.num_new_sampled_tokens_per_step,
         )
 
+        # The indices, query offsets, positions and token assembly above use
+        # device counters on the ordered compute stream. Wait for the separate
+        # D2H snapshot only when the host needs the post-rejection counts.
+        # exact_host precludes adaptive verification and mixed prefill.
+        # Only this unpadded decoder calls prepare_attn unconditionally and
+        # has no CPU length consumers in the intervening state-copy path.
+        early_gdn = (
+            defer_exact_host
+            and os.getenv("QWEN_DFLASH_EARLY_GDN") == "1"
+            and getattr(self.speculator, "_a3_dflash_fa3", False)
+            and getattr(self.model_state, "supports_dflash_early_gdn", False)
+            and not self.model_state._align_mode
+            and getattr(self.model_state, "device_metadata", None) is None
+            and getattr(self.model_state, "recoverssm", None) is None
+            and num_reqs == num_reqs_padded
+            and getattr(batch_desc, "num_ubatches", 1) == 1
+            and not getattr(scheduler_output, "mamba_prefill_checkpoints", None)
+            and not self.lora_config
+            and not batch_req_state.is_prefilling_np[:num_reqs].any()
+        )
+        if early_gdn:
+            # Only used as a nonzero upper bound for GDN padding detection.
+            # Never pass a previous step's CPU length to a metadata builder.
+            attn_state = None
+            self.input_buffers.seq_lens_np[:num_reqs] = self.max_model_len
+        elif defer_exact_host:
+            self._refresh_dflash_lengths(req_ids)
+            attn_state = build_attn_state(
+                self.vllm_config,
+                self.input_buffers.seq_lens_np,
+                num_reqs,
+                num_scheduled_tokens_np,
+                num_valid_tokens,
+                kv_cache_config=self.kv_cache_config,
+            )
+
         # CPU upper bound on seq_lens (num_computed_tokens + num_scheduled_tokens).
         # Added by vLLM PR #40654 to avoid GPU->CPU sync for seq_lens.
-        num_computed_tokens_np = self.req_states.num_computed_tokens_np[idx_mapping_np]
-        seq_lens_cpu_upper_bound_np = np.zeros(num_reqs_padded, dtype=np.int32)
-        np.add(
-            num_computed_tokens_np,
-            num_scheduled_tokens_upper_bound,
-            out=seq_lens_cpu_upper_bound_np[:num_reqs],
-        )
+        if early_gdn:
+            # These two host fields are finalized in place before FIA or the model reads them.
+            num_computed_tokens_np = np.zeros(num_reqs, dtype=np.int32)
+            seq_lens_cpu_upper_bound_np = self.input_buffers.seq_lens_np[:num_reqs].copy()
+        else:
+            num_computed_tokens_np = self.req_states.num_computed_tokens_np[idx_mapping_np]
+            seq_lens_cpu_upper_bound_np = np.zeros(num_reqs_padded, dtype=np.int32)
+            np.add(
+                num_computed_tokens_np,
+                num_scheduled_tokens_upper_bound,
+                out=seq_lens_cpu_upper_bound_np[:num_reqs],
+            )
         seq_lens_cpu_upper_bound = torch.from_numpy(seq_lens_cpu_upper_bound_np)
 
         prompt_lens = None
@@ -1286,6 +1356,36 @@ class NPUModelRunner(GPUModelRunner):
             seq_lens_np=self.input_buffers.seq_lens_np,
             attn_state=attn_state,
         )
+        if early_gdn:
+            def finish_lengths(batch):
+                self._refresh_dflash_lengths(req_ids)
+                current = batch.seq_lens_np[:num_reqs]
+                batch.num_computed_tokens_np[:] = current - 8
+                seq_lens_cpu_upper_bound_np[:num_reqs] = current
+                batch.attn_state = build_attn_state(
+                    self.vllm_config, batch.seq_lens_np, num_reqs, num_scheduled_tokens_np,
+                    num_valid_tokens, kv_cache_config=self.kv_cache_config,
+                )
+                exact = current.tolist()
+                checked = getattr(self, "_early_gdn_checks", 0)
+                if checked < 12 or checked % 512 == 0:
+                    if exact != seq_lens[:num_reqs].tolist():
+                        raise RuntimeError("DFlash post-rejection length mismatch")
+                    if checked in (0, 512):
+                        print("DFLASH_EARLY_GDN verified", num_reqs, checked, flush=True)
+                self._early_gdn_checks = checked + 1
+                batch._gap83_exact = exact
+
+            input_batch._finish_dflash_lengths = finish_lengths
+        elif exact_host and num_reqs == num_reqs_padded:
+            current = self.input_buffers.seq_lens_np[:num_reqs].tolist()
+            checked = getattr(self, "_gap83_checks", 0)
+            if checked < 12 or checked % 512 == 0:
+                assert current == seq_lens[:num_reqs].tolist(), "unexpected DFlash target length mirror"
+                if checked in (0, 512):
+                    print("GAP83 verified target lengths", num_reqs, checked, flush=True)
+            self._gap83_checks = checked + 1
+            input_batch._gap83_exact = current
         # vLLM main (#57980) dropped the module-level maybe_partition_pcp_batch
         # helper; PCPManager.partition_batch now takes the batch descriptor.
         if self.pcp_manager is not None:

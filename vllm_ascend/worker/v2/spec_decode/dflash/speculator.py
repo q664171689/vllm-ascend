@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import replace
@@ -15,6 +16,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_speculator
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
@@ -24,7 +26,7 @@ from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
 from vllm_ascend.attention.flashmla import FlashMLAMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dflash_inputs_triton
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import lmhead_tp_enable, vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory, build_attn_metadata_wrapper
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import active_draft_request_count, draft_metadata_request_count
@@ -164,7 +166,48 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
             from vllm_ascend.models.quarot_utils import align_qwen35_dflash_fc
 
             align_qwen35_dflash_fc(model, self.vllm_config)
+        self._compact_dflash_ids = None
+        if (
+            os.getenv("QWEN_DFLASH_COMPACT_GREEDY") == "1"
+            and type(model).__name__ == "DFlashQwen3ForCausalLM"
+            and getattr(model, "draft_id_to_target_id", None) is not None
+            and not lmhead_tp_enable()
+            and not self.use_local_argmax_reduction
+        ):
+            # Resolve offsets once before graph capture. Sorted unique target IDs
+            # preserve first-index tie breaks. An all -inf row must return ID 0.
+            offset = model.draft_id_to_target_id.detach()
+            if offset.ndim == 1 and offset.numel() == model.config.draft_vocab_size:
+                ids = torch.arange(offset.numel(), dtype=torch.long, device=offset.device) + offset
+                host = ids.cpu().numpy()
+                if len(host) and host[0] == 0 and host[-1] < model.config.vocab_size and np.all(np.diff(host) > 0):
+                    self._compact_dflash_ids = ids
+                    print("DFLASH_COMPACT mapping ready", len(host), flush=True)
         return model
+
+    def sample_draft(
+        self, hidden_states, sample_src_positions, idx_mapping, temperature, seeds,
+        draft_step, draft_logits, spec_step_idx=0, num_steps=1,
+    ):
+        ids = getattr(self, "_compact_dflash_ids", None)
+        if (
+            ids is not None
+            and getattr(self, "_a3_dflash_fa3", False)
+            and draft_logits is None
+            and self.acceptance_estimator is None
+            and self.draft_watermarker is None
+        ):
+            # Keep the original TP head, scaling, NaN policy and greedy selection.
+            # Only the winning IDs, not every logit, need the D2T remap.
+            logits = self.model.logits_processor(self.model.lm_head, hidden_states)
+            if not getattr(self, "_compact_dflash_seen", False):
+                print("DFLASH_COMPACT greedy", logits.shape[-1], flush=True)
+                self._compact_dflash_seen = True
+            return ids.index_select(0, greedy_argmax(logits))
+        return super().sample_draft(
+            hidden_states, sample_src_positions, idx_mapping, temperature, seeds,
+            draft_step, draft_logits, spec_step_idx=spec_step_idx, num_steps=num_steps,
+        )
 
     def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
         assert self.input_batch is not None
@@ -187,6 +230,10 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
 
     def _build_uniform_attn_metadata(self, batch_desc: BatchExecutionDescriptor, *args, **kwargs):
         # The FULL graph manager refreshes the captured A3 schedule exactly once.
+        # In GQA FULL mode propose() discards this result. The graph
+        # manager binds the same fields from the current proposal below.
+        if getattr(self, "_gap83_gqa", False) and batch_desc.cg_mode == CUDAGraphMode.FULL:
+            return None
         if self.use_a3_mla_sink and batch_desc.cg_mode == CUDAGraphMode.FULL:
             return None
         return super()._build_uniform_attn_metadata(batch_desc, *args, **kwargs)
@@ -254,7 +301,8 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
             # FULL replay uses the captured padded Q, so FIA needs cumulative
             # query lengths through every padded request slot. This covers
             # FIA-backed GQA and MLA drafts alike, as in DSpark.
-            self._update_draft_attn_metadata(attn_metadata, num_reqs_padded)
+            if not getattr(self, "_a3_dflash_fa3", False):
+                self._update_draft_attn_metadata(attn_metadata, num_reqs_padded)
         if use_fia and attn_metadata and valid_queries is not None and any(count < step for count in valid_queries):
             self._split_window_query_padding(attn_metadata, valid_queries)
         return attn_metadata
@@ -390,6 +438,25 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                     windowed_fia_layers.append(layer_name)
 
         self.attn_backends = attn_backends
+        self._a3_dflash_fa3 = (
+            os.getenv("QWEN_DFLASH_A3_FA3") == "1" and bool(attn_backends)
+            and all(b.full_cls_name() == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
+                    for b in attn_backends.values())
+        )
+        if self._a3_dflash_fa3:
+            # A3 scheduler runs asynchronously before graph replay, unlike A6.
+            self.supports_decode_metadata_update = False
+            for groups in self.attn_groups:
+                for group in groups:
+                    group.get_metadata_builder(0)._a3_qwen_dflash = True
+            print("A3_DFLASH_FA3 enabled", len(attn_backends), flush=True)
+        self._gap83_gqa = (
+            os.getenv("DFLASH_FAST_FIA") == "1"
+            and self.vllm_config.model_config.hf_text_config.model_type == "qwen3_5_moe_text"
+            and self.dp_size == self.dcp_size == 1 and self.pcp_manager is None
+            and self.num_query_per_req == 8 and bool(attn_backends)
+            and all(b is AscendAttentionBackend for b in attn_backends.values())
+        )
         self._windowed_fia_layers = tuple(windowed_fia_layers)
         self._windowed_flashmla_builders = tuple(
             group.get_metadata_builder(0).flashmla_state

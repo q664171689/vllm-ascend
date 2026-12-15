@@ -1,5 +1,6 @@
 from collections.abc import Callable, Mapping
 from typing import Any
+from types import SimpleNamespace
 
 import torch
 from vllm.config import VllmConfig
@@ -105,6 +106,15 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
             # Length preparation and FlashAttn tiling run inside the graph,
             # reading the draft's persistent device buffers on every replay.
             return super().run_fullgraph(desc)
+        if getattr(self.speculator, "_a3_dflash_fa3", False):
+            # Core propose() already built FA3 tiling using current NPU lengths.
+            # The builder refreshes the captured scheduler buffer in place.
+            # No FIA update stream or second metadata build is needed.
+            return super().run_fullgraph(desc)
+        if getattr(self.speculator, "_gap83_gqa", False):
+            fast = self._fia_context(desc)
+            if fast is not None:
+                return self._replay_fia(desc, fast)
         draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
             desc.num_reqs,
             self.speculator.input_batch.seq_lens_cpu_upper_bound,
@@ -114,6 +124,66 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         else:
             # This will be removed once the refactoring is fully complete.
             return self._graph_replay(desc, attn_backend, num_tokens, draft_attn_metadatas)
+
+    def _fia_context(self, desc):
+        from vllm_ascend.attention.attention_v1 import FIAParamProvider, FIAV2ParamProvider
+        from vllm_ascend.worker.v2.spec_decode.draft_metadata import active_draft_request_count
+
+        graph = self.graphs[desc]
+        spec = self.speculator
+        n = desc.num_reqs
+        if (not isinstance(graph, UpdatableGraph) or not graph.provider_sizes
+                or not n or active_draft_request_count(spec) != n or desc.num_tokens != n * 8):
+            return None
+        if any(type(p) not in (FIAParamProvider, FIAV2ParamProvider)
+               or getattr(p, "sliding_window", None) is not None for p in graph.provider_sizes):
+            return None
+        by_name = {name: group for groups in spec.attn_groups for group in groups for name in group.layer_names}
+        if any(p.layer_name not in by_name or by_name[p.layer_name].kernel_block_size is not None
+               for p in graph.provider_sizes):
+            return None
+        # Only the lengths and live block table are consumed by FIA providers.
+        # Never cache a request's KV length or use the optimistic CPU bound.
+        q = list(range(8, n * 8 + 1, 8))
+        tables = spec.block_tables.input_block_tables
+        ctx = {}
+        for p in graph.provider_sizes:
+            gid = by_name[p.layer_name].kv_cache_group_id
+            ctx[p.layer_name] = SimpleNamespace(actual_seq_lengths_q=q, max_query_len=8,
+                                                block_tables=tables[gid][:n], seq_lens_list=None)
+        return ctx
+
+    def _replay_fia(self, desc, ctx):
+        spec, n, graph = self.speculator, desc.num_reqs, self.graphs[desc]
+        lengths = spec.input_buffers.seq_lens[:n]
+        if not hasattr(self, "_gap83_host"):
+            self._gap83_host = torch.empty_like(spec.input_buffers.seq_lens, device="cpu", pin_memory=True)
+            self._gap83_ready = torch.npu.Event()
+            self._gap83_checked = set()
+        host = self._gap83_host[:n]
+        host.copy_(lengths, non_blocking=True)
+        # The copy and its event precede replay. No dependency on graph completion.
+        self._gap83_ready.record()
+        if desc not in self._gap83_checked:
+            ref = spec.build_draft_attn_metadatas(n, spec.input_batch.seq_lens_cpu_upper_bound)[0]
+            self._gap83_ready.synchronize()
+            for name, cur in ctx.items():
+                old = ref[name]
+                assert old.actual_seq_lengths_q == cur.actual_seq_lengths_q
+                assert old.seq_lens_list == host.tolist()
+                assert old.block_tables.data_ptr() == cur.block_tables.data_ptr()
+                assert old.block_tables.shape == cur.block_tables.shape
+                assert old.block_tables.stride() == cur.block_tables.stride()
+            self._gap83_checked.add(desc)
+            print("GAP83 verified draft FIA", n, flush=True)
+        self.update_stream.wait_stream(torch.npu.current_stream())
+        ret = super().run_fullgraph(desc)
+        self._gap83_ready.synchronize()
+        exact = host.tolist()
+        for meta in ctx.values():
+            meta.seq_lens_list = exact
+        graph.update(self.update_stream, graph.resolve_tasks(ContextSource(ctx)))
+        return ret
 
     def _graph_replay(self, desc, attn_backend, num_tokens, draft_attn_metadatas):
         self.update_stream.wait_stream(torch.npu.current_stream())

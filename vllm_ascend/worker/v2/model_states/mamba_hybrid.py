@@ -467,6 +467,8 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             self.recoverssm.record_step(self.attn_metadata, attn_groups, for_capture=for_capture)
         return self.attn_metadata
 
+    supports_dflash_early_gdn = True
+
     def _build_attn_metadata_for_batch(
         self,
         input_batch: AscendInputBatch,
@@ -579,8 +581,15 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 and all_spec_decode
             )
             build_groups, followers = _partition_gdn_groups(attn_groups, share_recover=share_recover)
-        metadata = build_attn_metadata(
-            attn_groups=build_groups,
+        finish = getattr(input_batch, "_finish_dflash_lengths", None)
+        if finish is not None:
+            if for_capture or not all_spec_decode or pcp_context is not None or num_reqs != input_batch.num_reqs:
+                raise RuntimeError("invalid early GDN decode batch")
+            del input_batch._finish_dflash_lengths
+
+        # Build each group exactly once. Keep the original cache-group indexes
+        # and run the normal GDN leader/follower materialization on the same stream.
+        kwargs = dict(
             mamba_prefill_checkpoints=checkpoints,
             num_reqs=num_reqs,
             num_actual_reqs=input_batch.num_reqs,
@@ -605,6 +614,27 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             full_graph_mode=cudagraph_mode == CUDAGraphMode.FULL,
             for_cudagraph_capture=for_capture,
         )
+        if finish is not None:
+            early = [[] for _ in build_groups]
+            late = [[] for _ in build_groups]
+            for gid, groups in enumerate(build_groups):
+                for group in groups:
+                    builder = group.get_metadata_builder(0)
+                    device_only = isinstance(builder, AscendGDNAttentionMetadataBuilder) or (
+                        type(builder).__module__ == "vllm_ascend.attention.flash_attention_v3"
+                        and type(builder).__name__ == "AscendFlashAttentionMetadataBuilder"
+                    )
+                    (early if device_only else late)[gid].append(group)
+            metadata = build_attn_metadata(attn_groups=early, **kwargs)
+        else:
+            def mark(group_idx, common):
+                common.dflash_target_lengths = (common.seq_lens, exact)
+
+            exact = getattr(input_batch, "_gap83_exact", None)
+            use_exact = exact is not None and not for_capture and all_spec_decode and num_reqs == len(exact)
+            metadata = build_attn_metadata(
+                attn_groups=build_groups, common_metadata_callback=mark if use_exact else None, **kwargs
+            )
         graph_writes: dict[GDNGraphStateUpdater, list] = {}
         for group_id, group, builder, (first_layer, updater) in followers:
             table = group.map_to_kernel_block_table(block_tables[group_id])
@@ -620,4 +650,19 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         for updater, writes in graph_writes.items():
             if writes:
                 updater.apply(writes)
+        if finish is not None:
+            finish(input_batch)
+            kwargs["attn_state"] = input_batch.attn_state
+            exact = input_batch._gap83_exact
+
+            def mark_exact(group_idx, common):
+                common.dflash_target_lengths = (common.seq_lens, exact)
+
+            metadata.update(build_attn_metadata(
+                attn_groups=late, common_metadata_callback=mark_exact, **kwargs
+            ))
+            if not getattr(self, "_early_gdn_logged", False):
+                print("DFLASH_EARLY_GDN groups", sum(map(len, early)), len(followers),
+                      sum(map(len, late)), flush=True)
+                self._early_gdn_logged = True
         return metadata
