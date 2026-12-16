@@ -1,0 +1,25 @@
+tests/ut/models/test_qwen3_5_vl_preprocess.py
+  s_04f6b48f2298f1::t_c6a2d283e44478 161-217
+vllm_ascend/models/qwen3_5_vl.py
+  s_04f6b48f2298f1::t_6b4852b3f212e8 211-238
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "5ef56559e344ccd4360da0ee9e31ade688945ec2",
+  "prompts": {},
+  "sessions": {
+    "s_04f6b48f2298f1": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27d54-4b56-7082-9a96-71b987192e99",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zc02384840 <zc02384840@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_6b4852b3f212e8": 24,
+    "t_c6a2d283e44478": 23
+  }
+}
