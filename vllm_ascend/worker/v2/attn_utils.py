@@ -152,6 +152,31 @@ def ring_state_update_skipped() -> bool:
     return _SKIP_RING_STATE_UPDATE.get()
 
 
+def _resize_dflash_blocks(specs, block_size):
+    """Right-size a six-layer draft's oversized BF16 pages on QFA TP2.
+    One target block covers four draft blocks. Preserve the 128-token
+    kernel page, KV dtype, per-layer ownership and sliding-window size.
+    """
+    kernel_size = 128
+    draft = {k: v for k, v in specs.items() if v.is_draft}
+    if (
+        len(draft) != 6
+        or block_size % (4 * kernel_size)
+        or sum(type(s) is FullAttentionSpec for s in draft.values()) != 1
+        or sum(type(s) is SlidingWindowSpec for s in draft.values()) != 5
+        or not all(s.dtype == torch.bfloat16 and s.num_kv_heads == 4 and s.head_size == 128 for s in draft.values())
+    ):
+        return
+    for name, spec in draft.items():
+        # One QFA row stores 512 bytes and a 4-byte scale. A draft row
+        # needs 2048 bytes. Give each draft kernel block three equally
+        # sized segments (key, value, unused) to leave room for scales on
+        # target pages without fractional strides in either backend.
+        small = replace(spec, block_size=block_size // 4, page_size_padded=None)
+        pitch = 3 * (small.real_page_size_bytes // 2)
+        specs[name] = replace(small, page_size_padded=pitch)
+
+
 def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec], minimum_page_size: int = 0) -> None:
     """Align dense K/V segments before padding a shared Attention/Mamba pool."""
     if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_specs.values()):
@@ -239,9 +264,19 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             # Match upstream customization, including kernel-block stride alignment.
             spec = customize_attention_spec(attn_module.get_attn_backend(), spec)
         if type(spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):
-            spec = mxfp_cache_spec(spec)
+            # A draft may override the target dtype even when its attention
+            # module does not expose kv_cache_dtype. None means inherit.
+            is_draft = spec.is_draft
+            default_dtype = "mxfp8"
+            if is_draft:
+                draft_config = getattr(vllm_config, "speculative_config", None)
+                default_dtype = getattr(draft_config, "kv_cache_dtype", None) or default_dtype
+            if getattr(attn_module, "kv_cache_dtype", default_dtype) == "mxfp8":
+                spec = mxfp_cache_spec(spec)
         elif type(spec) is FullAttentionSpec and is_qfa_int8_kv_quant(vllm_config):
-            spec = qfa_int8_cache_spec(spec)
+            # The target's INT8 packet layout must not replace the BF16 draft.
+            if not (spec.is_draft and getattr(vllm_config.speculative_config, "kv_cache_dtype", None) == "auto"):
+                spec = qfa_int8_cache_spec(spec)
         kv_cache_spec[layer_name] = spec
         if isinstance(spec, AttentionSpec) and getattr(attn_module, "align_kv_cache_with_mamba", True):
             attention_layer_names.append(layer_name)
@@ -273,6 +308,10 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
                     kv_cache_spec[layer_name] = replace(spec, page_size_padded=mamba_page_size)
             kv_cache_spec.update(mamba_specs)
         else:
+            if getattr(vllm_config.speculative_config, "method", None) == "dflash" and is_qfa_int8_kv_quant(
+                vllm_config
+            ):
+                _resize_dflash_blocks(kv_cache_spec, vllm_config.cache_config.block_size)
             _align_hybrid_attention_page_sizes(kv_cache_spec)
             common_page_size = max(spec.page_size_bytes for spec in (*kv_cache_spec.values(), *mamba_specs.values()))
             for layer_name in attention_layer_names:
@@ -689,7 +728,9 @@ def build_attn_state(
     return attn_state
 
 
-def _get_layer_kv_cache_specs(kv_cache_config: KVCacheConfig) -> dict[str, KVCacheSpec]:
+def _get_layer_kv_cache_specs(
+    kv_cache_config: KVCacheConfig, vllm_config: VllmConfig | None = None
+) -> dict[str, KVCacheSpec]:
     layer_kv_cache_spec: dict[str, KVCacheSpec] = {}
     for group_kv_cache_spec in kv_cache_config.kv_cache_groups:
         group_spec = group_kv_cache_spec.kv_cache_spec
@@ -698,6 +739,15 @@ def _get_layer_kv_cache_specs(kv_cache_config: KVCacheConfig) -> dict[str, KVCac
                 layer_kv_cache_spec[layer_name] = group_spec.kv_cache_specs[layer_name]
             else:
                 layer_kv_cache_spec[layer_name] = group_spec
+    if getattr(vllm_config, "speculative_config", None) is not None and (
+        is_c8_mxfp_kv_quant(vllm_config) or is_qfa_int8_kv_quant(vllm_config)
+    ):
+        # FullAttentionSpec.merge can lose the draft flag. Restore it per
+        # layer without mutating the shared group or its target layers.
+        for name, layer in get_layers_from_vllm_config(vllm_config, AttentionLayerBase).items():
+            spec = layer_kv_cache_spec.get(name)
+            if type(spec) is FullAttentionSpec and not spec.is_draft and layer.is_draft_layer:
+                layer_kv_cache_spec[name] = replace(spec, is_draft=True)
     return layer_kv_cache_spec
 
 
@@ -1031,7 +1081,7 @@ def _allocate_kv_cache(
     kv_cache_raw_tensors: dict[str, Any] = {}
     # prefill disaggregation need the addr of cache tensor be aligned with 2M
     alignment = KV_CACHE_BUFFER_ALIGNMENT
-    layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
+    layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config, vllm_config)
     reuse_layout = get_layerwise_reuse_layout(kv_cache_config)
     if reuse_layout is not None:
         return allocate_cache_backing(
@@ -1310,11 +1360,11 @@ def _allocate_kv_cache(
                 if type(layer_spec) is not FullAttentionSpec:
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
-                if is_c8_mxfp_kv_quant(vllm_config):
+                if layer_spec.dtype == torch.float8_e4m3fn and is_c8_mxfp_kv_quant(vllm_config):
                     # One packet-backed allocation holds K, V and both scales.
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
-                if is_qfa_int8_kv_quant(vllm_config):
+                if layer_spec.dtype == torch.int8 and is_qfa_int8_kv_quant(vllm_config):
                     # One packet allocation: K + FP32 K_descale + V.
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
@@ -1635,7 +1685,7 @@ def _reshape_kv_cache_v2(
         raise ValueError("Reshape KV cache requires KVCacheConfig.")
 
     vllm_config = get_current_vllm_config()
-    layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
+    layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config, vllm_config)
     kv_caches: dict[str, Any] = {}
     # Qwen4 QSA hybrids (Qwen3.8 Flash Next) reconstruct every owner's
     # view from the same deterministic layout that _allocate_kv_cache used:
@@ -1668,14 +1718,22 @@ def _reshape_kv_cache_v2(
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
 
-            if type(kv_cache_spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):
+            if (
+                type(kv_cache_spec) is FullAttentionSpec
+                and kv_cache_spec.dtype == torch.float8_e4m3fn
+                and is_c8_mxfp_kv_quant(vllm_config)
+            ):
                 raw_cache = kv_cache_raw_tensors[layer_name]
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError("C8_MXFP requires one combined raw allocation per layer.")
                 kv_caches[layer_name] = mxfp_cache_views_for_spec(raw_cache, kv_cache_spec, kernel_block_size)
                 continue
 
-            if type(kv_cache_spec) is FullAttentionSpec and is_qfa_int8_kv_quant(vllm_config):
+            if (
+                type(kv_cache_spec) is FullAttentionSpec
+                and kv_cache_spec.dtype == torch.int8
+                and is_qfa_int8_kv_quant(vllm_config)
+            ):
                 raw_cache = kv_cache_raw_tensors[layer_name]
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError("QFA INT8 requires one combined raw allocation per layer.")

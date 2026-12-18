@@ -32,8 +32,10 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MLAAttentionSpec,
     SlidingWindowMLASpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_kv_cache_spec_kind,
+    replace_as,
 )
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
@@ -79,6 +81,44 @@ from vllm_ascend.models.step5.cache_config import (
 from vllm_ascend.platform import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
+
+
+def _regroup_dflash_pages(groups):
+    """Avoid one table per layer when a single full-context draft layer
+    is the smallest bucket. Merge only equal, already resolved specs.
+    """
+    if not groups or any(len(g.layer_names) != 1 for g in groups):
+        return groups
+    buckets = []
+    for group in groups:
+        for first, layers in buckets:
+            if (
+                type(first.kv_cache_spec) is type(group.kv_cache_spec)
+                and first.kv_cache_spec == group.kv_cache_spec
+                and first.kv_cache_spec.is_draft == group.kv_cache_spec.is_draft
+            ):
+                layers.extend(group.layer_names)
+                break
+        else:
+            buckets.append((group, list(group.layer_names)))
+    sizes = sorted(len(layers) for _, layers in buckets)
+    if len(sizes) != 4:
+        return groups
+    singleton, width, attention, recurrent = sizes
+    if (
+        singleton != 1
+        or width < 2
+        or attention % width != 0
+        or recurrent != 3 * attention
+        or len({g.kv_cache_spec.page_size_bytes for g in groups}) != 1
+    ):
+        return groups
+    result = []
+    for first, layers in buckets:
+        count = (len(layers) + width - 1) // width
+        result.extend(replace(first, layer_names=layers[i::count]) for i in range(count))
+    print("DFlash KV groups", len(groups), "->", len(result), "bucket sizes", sizes, flush=True)
+    return result
 
 
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
@@ -129,6 +169,32 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
         if groups is None:
             groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
+            if getattr(vllm_config.speculative_config, "method", None) == "dflash":
+                groups = _regroup_dflash_pages(groups)
+                # Keep the model's original window mask and weights. Retain the
+                # physical pages below the window as well, allowing prefix hits
+                # and copy-on-write for partial blocks through FullAttentionManager.
+                if (
+                    len(groups) == 14
+                    and vllm_config.cache_config.enable_prefix_caching
+                    and getattr(vllm_config.kv_transfer_config, "kv_role", None) in ("kv_producer", "kv_consumer")
+                    and vllm_config.cache_config.prefix_match_unit == 64
+                ):
+                    for i, group in enumerate(groups):
+                        spec = group.kv_cache_spec
+                        if (
+                            type(spec) is SlidingWindowSpec
+                            and spec.sliding_window == 4096
+                            and len(group.layer_names) == 5
+                            and spec.num_kv_heads == 4
+                            and spec.head_size == 128
+                        ):
+                            full = replace_as(spec, FullAttentionSpec, drop=("extra_retained_tokens", "bounded_replay"))
+                            assert full.sliding_window == spec.sliding_window
+                            assert full.block_size == spec.block_size
+                            assert full.page_size_bytes == spec.page_size_bytes
+                            groups[i] = replace(group, kv_cache_spec=full)
+                            print("DFlash retaining SWA pages, window", full.sliding_window, flush=True)
             transfer_config = (
                 vllm_config.kv_transfer_config if vllm_config.attention_config.hisparse_config is not None else None
             )

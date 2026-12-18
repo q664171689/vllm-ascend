@@ -231,6 +231,10 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         is_graph_capture_size = num_input_tokens in self.capture_sizes and (
             self.capture_query_len is None or common.max_query_len <= self.capture_query_len
         )
+        if getattr(self, "_a3_qwen_dflash", False):
+            # DFlash token buckets differ from target capture sizes. Keep each
+            # source-address/shape pair stable even for padded replay batches.
+            is_graph_capture_size = True
         # FA3 sizes split workspace from the per-request query bound. Using the
         # entire batch token count for decode overallocates by the batch size.
         # Prefill can share a token bucket but must retain its own query length.
@@ -280,6 +284,9 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
                 if tiling.numel() * tiling.element_size() > buffer.untyped_storage().nbytes():
                     raise RuntimeError("FA3 scheduler metadata exceeds its graph-stable buffer capacity")
                 buffer.resize_(tiling.shape).copy_(tiling)
+                if getattr(self, "_a3_qwen_dflash", False) and not getattr(self, "_seen_replay", False):
+                    print("A3_DFLASH_FA3 reusing scheduler", num_input_tokens, active_reqs, flush=True)
+                    self._seen_replay = True
             elif is_graph_capture_size:
                 # 950 metadata appends an int32 KV offset per request. Reserve
                 # that tail once so changing active batch size keeps the address.
@@ -288,6 +295,35 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
                 scheduler_metadata[spec] = buffer[: tiling.numel()].copy_(tiling)
             else:
                 scheduler_metadata[spec] = tiling
+        if (
+            getattr(self, "_a3_qwen_dflash", False)
+            and self.block_size == 128
+            and common.causal
+            and self.scheduler_specs
+            and all(s[-1] == 2048 for s in self.scheduler_specs)
+        ):
+            # Keep graph addresses stable. A3 FA3 may fetch an entire 512-token
+            # tile on the left, including retired SWA pages. A zero score does
+            # not suppress NaNs in V. Alias only pages wholly outside the union
+            # of the query windows to an already filled page within that union.
+            if not hasattr(self, "_swa_tables"):
+                self._swa_tables = {}
+            if graph_key not in self._swa_tables:
+                self._swa_tables[graph_key] = (
+                    block_tables.new_empty((self.max_num_reqs, block_tables.size(1))),
+                    torch.arange(block_tables.size(1), device=block_tables.device, dtype=block_tables.dtype).view(
+                        1, -1
+                    ),
+                )
+            storage, pages = self._swa_tables[graph_key]
+            dst = storage[:active_reqs]
+            first_q = (seq_lens - (query_start_loc[1:] - query_start_loc[:-1])).view(-1, 1)
+            # Last fully populated context page before Q. Short contexts need no remap.
+            valid = ((first_q // 128) - 1).clamp(0, block_tables.shape[1] - 1)
+            replacement = block_tables.gather(1, valid.long())
+            retired = pages < ((first_q - 2047).clamp_min(0) // 128)
+            torch.where(retired, replacement, block_tables, out=dst)
+            block_tables = dst
         return AscendFlashAttentionMetadata(
             num_actual_tokens=common.num_actual_tokens,
             query_start_loc=query_start_loc,

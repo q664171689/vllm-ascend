@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import math
 import os
 from importlib import import_module, util
@@ -32,6 +33,7 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import (
     KVPPConfig,
     StairConfig,
@@ -1786,6 +1788,7 @@ def _setup_compile_backend(
                 "vllm::mla_forward",
                 "vllm::dsa_forward",
                 "vllm::dsa_v41_forward",
+                "vllm::qwen_gdn_packed_attention_core_norm_with_output",
                 "vllm::minimax_m3_fused_sparse_forward",
                 "vllm::glm5next_kda_forward_with_output",
                 "vllm::step5_sparse_attention_forward",
@@ -2202,7 +2205,7 @@ def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
     )
 
 
-def _validate_fa3_common_constraints(config, selector) -> bool:
+def _validate_fa3_common_constraints(config, selector, *, private_draft=False) -> bool:
     """Validate attention properties shared by every FA3 model family."""
     if config is None or config.model_config is None:
         return False
@@ -2226,7 +2229,7 @@ def _validate_fa3_common_constraints(config, selector) -> bool:
                 "use_rswa",
             )
         )
-        and config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
+        and (private_draft or config.cache_config.cache_dtype in ("auto", "float16", "bfloat16"))
         and not getattr(config.speculative_config, "enable_adaptive_verification", False)
         and util.find_spec("flash_attn_npu_3") is not None
     )
@@ -2245,6 +2248,25 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
     )
 
 
+def _dflash_fa3_dp_allowed(spec, parallel) -> bool:
+    """Select a backend at model load, never per rank's current request count."""
+
+    if parallel.data_parallel_size == 1:
+        return True
+    if not envs.QWEN_DFLASH_MULTI_DP:
+        return False
+    draft = spec.draft_model_config
+    hf = getattr(draft, "hf_text_config", None) or getattr(draft, "hf_config", None)
+    # This snapshot's retired-page mask only handles the 2048-token SWA draft.
+    return (
+        getattr(hf, "head_dim", None) == 256
+        and getattr(hf, "num_key_value_heads", None) == 2
+        and getattr(hf, "sliding_window", None) == 2048
+        and getattr(hf, "num_hidden_layers", None) == 5
+        and tuple(getattr(hf, "layer_types", None) or ()) == ("sliding_attention",) * 5
+    )
+
+
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     """Select optional FA3 for compatible MiniMax, Step5, Qwen, or local GLM DFlash2 attention."""
     if backend_key != (False, False, False) or not get_current_hardware_profile().supports(
@@ -2260,6 +2282,38 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     if spec is None or spec.draft_model_config is None:
         return False
     from vllm.compilation import backends
+
+    model_tag = getattr(backends, "model_tag", None)
+    # Qwen DFlash uses a private BF16 KV group even when its verifier is C8.
+    # Do not enable this for the verifier, MLA, or any other draft family.
+
+    if (
+        envs.QWEN_DFLASH_A3_FA3
+        and model_tag == "dflash_head"
+        and spec.method == "dflash"
+        and spec.num_speculative_tokens in (3, 7)
+        and getattr(getattr(spec.target_model_config, "hf_text_config", None), "model_type", None) == "qwen3_5_moe_text"
+        and "DFlashDraftModel" in (spec.draft_model_config.architectures or ())
+    ):
+        from vllm_ascend.device.device_config import get_ascend_device_type
+        from vllm_ascend.device.hardware import AscendDeviceType
+
+        parallel = config.parallel_config
+        selected = (
+            get_ascend_device_type() == AscendDeviceType.A3
+            and not getattr(selector, "use_pcp", False)
+            and parallel.pipeline_parallel_size == parallel.decode_context_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and _dflash_fa3_dp_allowed(spec, parallel)
+            and config.cache_config.block_size == 128
+            and _validate_fa3_common_constraints(config, selector, private_draft=True)
+        )
+        if selected:
+            # r271 FA3 references THPDtypeType without linking libtorch_python.
+            # Expose the library already loaded by torch only in this worker.
+            ctypes.CDLL("libtorch_python.so", mode=ctypes.RTLD_GLOBAL)
+        print("A3_DFLASH_FA3 selected", selected, selector.kv_cache_dtype, flush=True)
+        return selected
 
     local_glm_dflash = (
         spec.method == "dflash"
