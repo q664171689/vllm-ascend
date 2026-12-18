@@ -24,8 +24,6 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
-import os
-
 import numpy as np
 import torch
 from vllm.compilation import breakable_cudagraph
@@ -62,6 +60,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
@@ -980,7 +979,7 @@ class NPUModelRunner(GPUModelRunner):
             return False
         if self.parallel_config.data_parallel_size == 1:
             return state.num_tokens == padded_tokens == len(state.req_ids) * width
-        if os.getenv("QWEN_DFLASH_MULTI_DP") != "1":
+        if not envs.QWEN_DFLASH_MULTI_DP:
             return False
         live = len(state.req_ids)
         capacity = graph_num_reqs if graph_num_reqs is not None else live
@@ -999,7 +998,7 @@ class NPUModelRunner(GPUModelRunner):
         # prepare_pos_seq_lens zeroes the inactive device rows. Never look up a
         # request slot for them, and never expose stale CPU buffer contents.
         lengths = self.input_buffers.seq_lens_np[:live].tolist() + [0] * (capacity - live)
-        if os.getenv("QWEN_DFLASH_VERIFY_DP") == "1" and lengths != device_lengths[:capacity].tolist():
+        if envs.QWEN_DFLASH_VERIFY_DP and lengths != device_lengths[:capacity].tolist():
             raise RuntimeError("DFlash DP length mismatch after rejection or graph padding")
         batch._gap83_exact = lengths
         if not getattr(self, "_dflash_dp_logged", False):
@@ -1039,20 +1038,28 @@ class NPUModelRunner(GPUModelRunner):
         req_ids = batch_req_state.req_ids
 
         exact_host = (
-            os.getenv("DFLASH_FAST_TARGET") == "1"
-            and self.speculative_config is not None and self.speculative_config.method == "dflash"
-            and self.speculator is not None and self.pcp_manager is None
+            envs.DFLASH_FAST_TARGET
+            and self.speculative_config is not None
+            and self.speculative_config.method == "dflash"
+            and self.speculator is not None
+            and self.pcp_manager is None
             and self.model_config.hf_text_config.model_type == "qwen3_5_moe_text"
             and self.parallel_config.pipeline_parallel_size == 1
             and self.parallel_config.decode_context_parallel_size == 1
-            and self.adaptive_verification is None and batch_desc.cg_mode == CUDAGraphMode.FULL
+            and self.adaptive_verification is None
+            and batch_desc.cg_mode == CUDAGraphMode.FULL
             and self._dflash_dp_shape_ok(batch_desc, batch_req_state, graph_num_reqs, num_tokens_after_padding)
-            and not batch_req_state.has_prefill and not self._can_skip_spec_cpu_length_sync()
+            and not batch_req_state.has_prefill
+            and not self._can_skip_spec_cpu_length_sync()
             and set(req_ids) == set(scheduler_output.scheduled_cached_reqs.req_ids)
-            and all(scheduler_output.num_scheduled_tokens[i] == self.speculative_config.num_speculative_tokens + 1
-                    and len(scheduler_output.scheduled_spec_decode_tokens.get(i, ())) == self.speculative_config.num_speculative_tokens for i in req_ids)
+            and all(
+                scheduler_output.num_scheduled_tokens[i] == self.speculative_config.num_speculative_tokens + 1
+                and len(scheduler_output.scheduled_spec_decode_tokens.get(i, ()))
+                == self.speculative_config.num_speculative_tokens
+                for i in req_ids
+            )
         )
-        defer_exact_host = exact_host and os.getenv("QWEN_DFLASH_LATE_WAIT") == "1"
+        defer_exact_host = exact_host and envs.QWEN_DFLASH_LATE_WAIT
         if exact_host:
             if not defer_exact_host:
                 self._refresh_dflash_lengths(req_ids)
@@ -1255,7 +1262,7 @@ class NPUModelRunner(GPUModelRunner):
         early_gdn = (
             defer_exact_host
             and self.parallel_config.data_parallel_size == 1
-            and os.getenv("QWEN_DFLASH_EARLY_GDN") == "1"
+            and envs.QWEN_DFLASH_EARLY_GDN
             and getattr(self.speculator, "_a3_dflash_fa3", False)
             and getattr(self.model_state, "supports_dflash_early_gdn", False)
             and not self.model_state._align_mode
@@ -1351,14 +1358,19 @@ class NPUModelRunner(GPUModelRunner):
             attn_state=attn_state,
         )
         if early_gdn:
+
             def finish_lengths(batch):
                 self._refresh_dflash_lengths(req_ids)
                 current = batch.seq_lens_np[:num_reqs]
                 batch.num_computed_tokens_np[:] = current - (self.speculative_config.num_speculative_tokens + 1)
                 seq_lens_cpu_upper_bound_np[:num_reqs] = current
                 batch.attn_state = build_attn_state(
-                    self.vllm_config, batch.seq_lens_np, num_reqs, num_scheduled_tokens_np,
-                    num_valid_tokens, kv_cache_config=self.kv_cache_config,
+                    self.vllm_config,
+                    batch.seq_lens_np,
+                    num_reqs,
+                    num_scheduled_tokens_np,
+                    num_valid_tokens,
+                    kv_cache_config=self.kv_cache_config,
                 )
                 exact = current.tolist()
                 checked = getattr(self, "_early_gdn_checks", 0)

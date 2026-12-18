@@ -70,7 +70,8 @@ def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]], *, share_reco
             if callable(getattr(builder, "prepare_step_metadata", None)):
                 return attn_groups, []
             if isinstance(builder, AscendGDNAttentionMetadataBuilder) and (
-                builder.supports_update_block_table or (share_recover and getattr(builder, "share_recover_decode", False))
+                builder.supports_update_block_table
+                or (share_recover and getattr(builder, "share_recover_decode", False))
             ):
                 key = (group.kv_cache_spec, type(builder))
                 if key in leaders:
@@ -627,6 +628,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                     (early if device_only else late)[gid].append(group)
             metadata = build_attn_metadata(attn_groups=early, **kwargs)
         else:
+
             def mark(group_idx, common):
                 common.dflash_target_lengths = (common.seq_lens, exact)
 
@@ -658,11 +660,8 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             def mark_exact(group_idx, common):
                 common.dflash_target_lengths = (common.seq_lens, exact)
 
-            metadata.update(build_attn_metadata(
-                attn_groups=late, common_metadata_callback=mark_exact, **kwargs
-            ))
+            metadata.update(build_attn_metadata(attn_groups=late, common_metadata_callback=mark_exact, **kwargs))
             if not getattr(self, "_early_gdn_logged", False):
-                print("DFLASH_EARLY_GDN groups", sum(map(len, early)), len(followers),
-                      sum(map(len, late)), flush=True)
+                print("DFLASH_EARLY_GDN groups", sum(map(len, early)), len(followers), sum(map(len, late)), flush=True)
                 self._early_gdn_logged = True
         return metadata

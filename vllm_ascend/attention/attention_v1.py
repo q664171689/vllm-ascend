@@ -509,10 +509,15 @@ def _draft_fia_read_views(key, value, block_table):
     """
     page = key[0].numel()
     pitch = key.stride(0) // page
-    if (key.shape != value.shape or key.stride() != value.stride()
-            or pitch not in (2, 3) or key.stride(0) != pitch * page or not key[0].is_contiguous()
-            or value.storage_offset() - key.storage_offset() != page
-            or key.untyped_storage().data_ptr() != value.untyped_storage().data_ptr()):
+    if (
+        key.shape != value.shape
+        or key.stride() != value.stride()
+        or pitch not in (2, 3)
+        or key.stride(0) != pitch * page
+        or not key[0].is_contiguous()
+        or value.storage_offset() - key.storage_offset() != page
+        or key.untyped_storage().data_ptr() != value.untyped_storage().data_ptr()
+    ):
         raise RuntimeError(f"Unexpected DFlash K/V layout {key.shape} {key.stride()} {value.stride()}")
     shape = (pitch * (key.size(0) - 1) + 1, *key.shape[1:])
     strides = (page, *key.stride()[1:])
@@ -987,10 +992,16 @@ class AscendAttentionBackendImpl(AttentionImpl):
             key, value, block_size = self._get_kv_cache_view(self.key_cache, self.value_cache)
             block_table = attn_metadata.block_tables
             actual_seq_lengths_kv = attn_metadata.seq_lens_list
-        if (block_table is not None and self.use_bnsd_kv_cache and not key.is_contiguous()
-                and key.dtype == torch.bfloat16 and key.ndim == 4
-                and key.shape[1] == 4 and key.shape[-1] == 128
-                and getattr(self.vllm_config.speculative_config, "method", None) == "dflash"):
+        if (
+            block_table is not None
+            and self.use_bnsd_kv_cache
+            and not key.is_contiguous()
+            and torch.bfloat16 == key.dtype
+            and key.ndim == 4
+            and key.shape[1] == 4
+            and key.shape[-1] == 128
+            and getattr(self.vllm_config.speculative_config, "method", None) == "dflash"
+        ):
             pitch = key.stride(0) // key[0].numel()
             key, value, block_table = _draft_fia_read_views(key, value, block_table)
             if not getattr(self, "_packed_draft", False):

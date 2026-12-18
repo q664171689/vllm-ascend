@@ -295,9 +295,13 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
                 scheduler_metadata[spec] = buffer[: tiling.numel()].copy_(tiling)
             else:
                 scheduler_metadata[spec] = tiling
-        if (getattr(self, "_a3_qwen_dflash", False)
-                and self.block_size == 128 and common.causal
-                and self.scheduler_specs and all(s[-1] == 2048 for s in self.scheduler_specs)):
+        if (
+            getattr(self, "_a3_qwen_dflash", False)
+            and self.block_size == 128
+            and common.causal
+            and self.scheduler_specs
+            and all(s[-1] == 2048 for s in self.scheduler_specs)
+        ):
             # Keep graph addresses stable. A3 FA3 may fetch an entire 512-token
             # tile on the left, including retired SWA pages. A zero score does
             # not suppress NaNs in V. Alias only pages wholly outside the union
@@ -307,8 +311,9 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
             if graph_key not in self._swa_tables:
                 self._swa_tables[graph_key] = (
                     block_tables.new_empty((self.max_num_reqs, block_tables.size(1))),
-                    torch.arange(block_tables.size(1), device=block_tables.device,
-                                 dtype=block_tables.dtype).view(1, -1),
+                    torch.arange(block_tables.size(1), device=block_tables.device, dtype=block_tables.dtype).view(
+                        1, -1
+                    ),
                 )
             storage, pages = self._swa_tables[graph_key]
             dst = storage[:active_reqs]

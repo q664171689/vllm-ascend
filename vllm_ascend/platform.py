@@ -18,8 +18,8 @@
 
 from __future__ import annotations
 
-import math
 import ctypes
+import math
 import os
 from importlib import import_module, util
 from typing import TYPE_CHECKING, Any
@@ -33,6 +33,7 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import (
     KVPPConfig,
     StairConfig,
@@ -2249,11 +2250,10 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
 
 def _dflash_fa3_dp_allowed(spec, parallel) -> bool:
     """Select a backend at model load, never per rank's current request count."""
-    import os
 
     if parallel.data_parallel_size == 1:
         return True
-    if os.getenv("QWEN_DFLASH_MULTI_DP") != "1":
+    if not envs.QWEN_DFLASH_MULTI_DP:
         return False
     draft = spec.draft_model_config
     hf = getattr(draft, "hf_text_config", None) or getattr(draft, "hf_config", None)
@@ -2286,14 +2286,18 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     model_tag = getattr(backends, "model_tag", None)
     # Qwen DFlash uses a private BF16 KV group even when its verifier is C8.
     # Do not enable this for the verifier, MLA, or any other draft family.
-    import os
-    if (os.environ.get("QWEN_DFLASH_A3_FA3") == "1" and model_tag == "dflash_head"
-            and spec.method == "dflash" and spec.num_speculative_tokens in (3, 7)
-            and getattr(getattr(spec.target_model_config, "hf_text_config", None), "model_type", None)
-            == "qwen3_5_moe_text"
-            and "DFlashDraftModel" in (spec.draft_model_config.architectures or ())):
+
+    if (
+        envs.QWEN_DFLASH_A3_FA3
+        and model_tag == "dflash_head"
+        and spec.method == "dflash"
+        and spec.num_speculative_tokens in (3, 7)
+        and getattr(getattr(spec.target_model_config, "hf_text_config", None), "model_type", None) == "qwen3_5_moe_text"
+        and "DFlashDraftModel" in (spec.draft_model_config.architectures or ())
+    ):
         from vllm_ascend.device.device_config import get_ascend_device_type
         from vllm_ascend.device.hardware import AscendDeviceType
+
         parallel = config.parallel_config
         selected = (
             get_ascend_device_type() == AscendDeviceType.A3

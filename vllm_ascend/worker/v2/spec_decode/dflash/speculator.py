@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import replace
@@ -20,6 +19,7 @@ from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_speculator
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import draft_config_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
@@ -174,7 +174,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 align_qwen35_dflash_fc(model, self.vllm_config)
         self._compact_dflash_ids = None
         if (
-            os.getenv("QWEN_DFLASH_COMPACT_GREEDY") == "1"
+            envs.QWEN_DFLASH_COMPACT_GREEDY
             and type(model).__name__ == "DFlashQwen3ForCausalLM"
             and getattr(model, "draft_id_to_target_id", None) is not None
             and not lmhead_tp_enable()
@@ -192,8 +192,16 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         return model
 
     def sample_draft(
-        self, hidden_states, sample_src_positions, idx_mapping, temperature, seeds,
-        draft_step, draft_logits, spec_step_idx=0, num_steps=1,
+        self,
+        hidden_states,
+        sample_src_positions,
+        idx_mapping,
+        temperature,
+        seeds,
+        draft_step,
+        draft_logits,
+        spec_step_idx=0,
+        num_steps=1,
     ):
         ids = getattr(self, "_compact_dflash_ids", None)
         if (
@@ -211,8 +219,15 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 self._compact_dflash_seen = True
             return ids.index_select(0, greedy_argmax(logits))
         return super().sample_draft(
-            hidden_states, sample_src_positions, idx_mapping, temperature, seeds,
-            draft_step, draft_logits, spec_step_idx=spec_step_idx, num_steps=num_steps,
+            hidden_states,
+            sample_src_positions,
+            idx_mapping,
+            temperature,
+            seeds,
+            draft_step,
+            draft_logits,
+            spec_step_idx=spec_step_idx,
+            num_steps=num_steps,
         )
 
     def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
@@ -447,9 +462,12 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
 
         self.attn_backends = attn_backends
         self._a3_dflash_fa3 = (
-            os.getenv("QWEN_DFLASH_A3_FA3") == "1" and bool(attn_backends)
-            and all(b.full_cls_name() == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
-                    for b in attn_backends.values())
+            envs.QWEN_DFLASH_A3_FA3
+            and bool(attn_backends)
+            and all(
+                b.full_cls_name() == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
+                for b in attn_backends.values()
+            )
         )
         if self._a3_dflash_fa3:
             # A3 scheduler runs asynchronously before graph replay, unlike A6.
@@ -463,17 +481,22 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         # The initial proposal's result is discarded on that path. Keep
         # the original update path for FA3, mixed backends, MLA and PCP.
         self._fia_rebuilds_on_replay = (
-            os.getenv("DFLASH_FAST_FIA") == "1"
+            envs.DFLASH_FAST_FIA
             and self.vllm_config.model_config.hf_text_config.model_type == "qwen3_5_moe_text"
-            and self.dp_size > 1 and self.dcp_size == 1 and self.pcp_manager is None
-            and self.num_query_per_req in (4, 6, 8) and bool(attn_backends)
+            and self.dp_size > 1
+            and self.dcp_size == 1
+            and self.pcp_manager is None
+            and self.num_query_per_req in (4, 6, 8)
+            and bool(attn_backends)
             and all(b is AscendAttentionBackend for b in attn_backends.values())
         )
         self._gap83_gqa = (
-            os.getenv("DFLASH_FAST_FIA") == "1"
+            envs.DFLASH_FAST_FIA
             and self.vllm_config.model_config.hf_text_config.model_type == "qwen3_5_moe_text"
-            and self.dp_size == self.dcp_size == 1 and self.pcp_manager is None
-            and self.num_query_per_req in (4, 6, 8) and bool(attn_backends)
+            and self.dp_size == self.dcp_size == 1
+            and self.pcp_manager is None
+            and self.num_query_per_req in (4, 6, 8)
+            and bool(attn_backends)
             and all(b is AscendAttentionBackend for b in attn_backends.values())
         )
         self._windowed_fia_layers = tuple(windowed_fia_layers)

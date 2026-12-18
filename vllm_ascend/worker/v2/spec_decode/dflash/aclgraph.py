@@ -1,6 +1,6 @@
 from collections.abc import Callable, Mapping
-from typing import Any
 from types import SimpleNamespace
+from typing import Any
 
 import torch
 from vllm.config import VllmConfig
@@ -133,15 +133,24 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         spec = self.speculator
         width = spec.num_query_per_req
         n = desc.num_reqs
-        if (not isinstance(graph, UpdatableGraph) or not graph.provider_sizes
-                or not n or active_draft_request_count(spec) != n or desc.num_tokens != n * width):
+        if (
+            not isinstance(graph, UpdatableGraph)
+            or not graph.provider_sizes
+            or not n
+            or active_draft_request_count(spec) != n
+            or desc.num_tokens != n * width
+        ):
             return None
-        if any(type(p) not in (FIAParamProvider, FIAV2ParamProvider)
-               or getattr(p, "sliding_window", None) is not None for p in graph.provider_sizes):
+        if any(
+            type(p) not in (FIAParamProvider, FIAV2ParamProvider) or getattr(p, "sliding_window", None) is not None
+            for p in graph.provider_sizes
+        ):
             return None
         by_name = {name: group for groups in spec.attn_groups for group in groups for name in group.layer_names}
-        if any(p.layer_name not in by_name or by_name[p.layer_name].kernel_block_size is not None
-               for p in graph.provider_sizes):
+        if any(
+            p.layer_name not in by_name or by_name[p.layer_name].kernel_block_size is not None
+            for p in graph.provider_sizes
+        ):
             return None
         # Only the lengths and live block table are consumed by FIA providers.
         # Never cache a request's KV length or use the optimistic CPU bound.
@@ -150,8 +159,9 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         ctx = {}
         for p in graph.provider_sizes:
             gid = by_name[p.layer_name].kv_cache_group_id
-            ctx[p.layer_name] = SimpleNamespace(actual_seq_lengths_q=q, max_query_len=width,
-                                                block_tables=tables[gid][:n], seq_lens_list=None)
+            ctx[p.layer_name] = SimpleNamespace(
+                actual_seq_lengths_q=q, max_query_len=width, block_tables=tables[gid][:n], seq_lens_list=None
+            )
         return ctx
 
     def _replay_fia(self, desc, ctx):

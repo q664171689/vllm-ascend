@@ -152,7 +152,6 @@ def ring_state_update_skipped() -> bool:
     return _SKIP_RING_STATE_UPDATE.get()
 
 
-
 def _resize_dflash_blocks(specs, block_size):
     """Right-size a six-layer draft's oversized BF16 pages on QFA TP2.
     One target block covers four draft blocks. Preserve the 128-token
@@ -160,11 +159,13 @@ def _resize_dflash_blocks(specs, block_size):
     """
     kernel_size = 128
     draft = {k: v for k, v in specs.items() if v.is_draft}
-    if (len(draft) != 6 or block_size % (4 * kernel_size)
-            or sum(type(s) is FullAttentionSpec for s in draft.values()) != 1
-            or sum(type(s) is SlidingWindowSpec for s in draft.values()) != 5
-            or not all(s.dtype == torch.bfloat16 and s.num_kv_heads == 4
-                       and s.head_size == 128 for s in draft.values())):
+    if (
+        len(draft) != 6
+        or block_size % (4 * kernel_size)
+        or sum(type(s) is FullAttentionSpec for s in draft.values()) != 1
+        or sum(type(s) is SlidingWindowSpec for s in draft.values()) != 5
+        or not all(s.dtype == torch.bfloat16 and s.num_kv_heads == 4 and s.head_size == 128 for s in draft.values())
+    ):
         return
     for name, spec in draft.items():
         # One QFA row stores 512 bytes and a 4-byte scale. A draft row
@@ -307,8 +308,9 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
                     kv_cache_spec[layer_name] = replace(spec, page_size_padded=mamba_page_size)
             kv_cache_spec.update(mamba_specs)
         else:
-            if (getattr(vllm_config.speculative_config, "method", None) == "dflash"
-                    and is_qfa_int8_kv_quant(vllm_config)):
+            if getattr(vllm_config.speculative_config, "method", None) == "dflash" and is_qfa_int8_kv_quant(
+                vllm_config
+            ):
                 _resize_dflash_blocks(kv_cache_spec, vllm_config.cache_config.block_size)
             _align_hybrid_attention_page_sizes(kv_cache_spec)
             common_page_size = max(spec.page_size_bytes for spec in (*kv_cache_spec.values(), *mamba_specs.values()))

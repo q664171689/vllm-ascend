@@ -49,6 +49,23 @@ def _bool_env(name: str, default: bool) -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Legacy r271 benchmark flags. All are non-sensitive. 0 (default) disables, 1 enables.
+    # Enable rank-local target metadata on multiple DP ranks.
+    "QWEN_DFLASH_MULTI_DP": lambda: os.getenv("QWEN_DFLASH_MULTI_DP", "0") == "1",
+    # Allow FA3 selection on compatible A3 draft configurations.
+    "QWEN_DFLASH_A3_FA3": lambda: os.getenv("QWEN_DFLASH_A3_FA3", "0") == "1",
+    # Reuse target sequence-length metadata.
+    "DFLASH_FAST_TARGET": lambda: os.getenv("DFLASH_FAST_TARGET", "0") == "1",
+    # Avoid redundant FIA metadata construction on replay.
+    "DFLASH_FAST_FIA": lambda: os.getenv("DFLASH_FAST_FIA", "0") == "1",
+    # Delay waiting for exact host lengths.
+    "QWEN_DFLASH_LATE_WAIT": lambda: os.getenv("QWEN_DFLASH_LATE_WAIT", "0") == "1",
+    # Prepare GDN inputs early.
+    "QWEN_DFLASH_EARLY_GDN": lambda: os.getenv("QWEN_DFLASH_EARLY_GDN", "0") == "1",
+    # Allow compact greedy draft sampling.
+    "QWEN_DFLASH_COMPACT_GREEDY": lambda: os.getenv("QWEN_DFLASH_COMPACT_GREEDY", "0") == "1",
+    # Debug rank-local lengths. This synchronizes the device.
+    "QWEN_DFLASH_VERIFY_DP": lambda: os.getenv("QWEN_DFLASH_VERIFY_DP", "0") == "1",
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.
