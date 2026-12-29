@@ -1752,7 +1752,10 @@ def should_skip_allreduce_across_dp_group(
     # inheriting a stale package-presence probe.
     if (
         get_current_hardware_profile().megamoe_requires_dp_sync
-        and getattr(ascend_config, "enable_fused_mc2", False)
+        and (
+            getattr(ascend_config, "enable_packed_megamoe", False) is True
+            or getattr(ascend_config, "enable_fused_mc2", False)
+        )
         and is_mega_moe_supported()
     ):
         return False

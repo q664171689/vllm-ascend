@@ -888,6 +888,8 @@ class AscendConfig:
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_mc2: int = 0
+    # Opt-in A3 W4A8 weight layout for the matching private MegaMoE kernel.
+    enable_packed_megamoe: bool = False
     # Derived from enable_fused_mc2=3: MegaMoE runs the shared expert inside
     # the operator instead of the separate shared-expert forward. enable_fused_mc2=2
     # keeps the shared expert separate. Internal flag, not user-settable.
@@ -969,7 +971,13 @@ class AscendConfig:
         # We will first roll back the megamoe internally and keep `enable_fused_mc2=2`
         # to enable the megamoe for testing capabilities.
         # These codes will be removed after megamoe is ready.
-        if self.enable_fused_mc2 in (0, 1):
+        if self.enable_packed_megamoe:
+            if self.enable_fused_mc2 != 0 or importlib.util.find_spec("cann_ops_transformer") is None:
+                raise ValueError("Packed MegaMoE needs MC0 and cann_ops_transformer")
+            if get_ascend_device_type().name != "A3":
+                raise ValueError("Packed MegaMoE requires A3")
+            self._megamoe_supported = True
+        elif self.enable_fused_mc2 in (0, 1):
             # When enable_fused_mc2=1, roll back to dispatch_ffn_combine.
             self._megamoe_supported = False
         elif self.enable_fused_mc2 in (2, 3):

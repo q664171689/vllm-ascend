@@ -1,0 +1,7 @@
+pr: 3
+entries:
+  - category: feature
+    text: >-
+      Qwen3.5-397B W4A8 users on A3 can enable packed MegaMoE with dynamic EPLB
+      at EP8 or EP16. Use the matching private CANN kernel and set
+      `enable_packed_megamoe=true` with `enable_fused_mc2=0`.

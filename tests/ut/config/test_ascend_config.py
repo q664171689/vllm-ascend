@@ -2178,6 +2178,30 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         self.assertEqual(init_ascend_config(vc).mega_moe_max_tokens, 131072)
 
     @_clean_up
+    @patch("vllm_ascend.ascend_config._MEGA_MOE_SUPPORTED", None)
+    @patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A3)
+    @patch(
+        "vllm_ascend.ascend_config.importlib.util.find_spec",
+        side_effect=lambda name, *args: object() if name == "cann_ops_transformer" else real_find_spec(name, *args),
+    )
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_packed_megamoe_opt_in(self, mock_fix, mock_find_spec, device):
+        vc = VllmConfig()
+        vc.additional_config = {"enable_fused_mc2": 0, "enable_packed_megamoe": True}
+        config = init_ascend_config(vc)
+        self.assertTrue(config.enable_packed_megamoe)
+        self.assertTrue(is_mega_moe_supported())
+        self.assertEqual(config.enable_fused_mc2, 0)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_packed_megamoe_rejects_combined_modes(self, mock_fix):
+        vc = VllmConfig()
+        vc.additional_config = {"enable_fused_mc2": 2, "enable_packed_megamoe": True}
+        with self.assertRaisesRegex(ValueError, "Packed MegaMoE needs MC0"):
+            init_ascend_config(vc)
+
+    @_clean_up
     @patch("vllm_ascend.ascend_config._MEGA_MOE_SUPPORTED", True)
     @patch.object(AscendConfig, "_is_megamoe_supported_by_config", return_value=True)
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
