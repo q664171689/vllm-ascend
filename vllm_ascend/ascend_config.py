@@ -928,6 +928,9 @@ class AscendConfig:
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
 
+    enable_mega_gdn_decode: bool = False
+    """Use FlashInfer Mega GDN on A3 for Qwen3.6-35B TP1/2/4 or Qwen3.5-397B TP2 speculative decode."""
+
     # ---- derived fields: sentinel default, after-validator overwrites ----
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit
     # numerical equivalence and performance are qualified on supported NPUs.
