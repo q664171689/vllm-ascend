@@ -65,6 +65,15 @@ from ..registry import register_scheme
 _MIN_AVG_ROWS_PER_EXPERT = 513
 
 
+def _mxfp8_group_size(quant_description: dict) -> int:
+    # Mixed checkpoints advertise the HiFloat4 group size globally, but
+    # MXFP8 Q/K/V still have one scale per 32 input channels.
+    group_size = quant_description.get("group_size", 32)
+    if group_size == 64 and any(v in ("W4A4_HIFP4", "W4A4_HIF4") for v in quant_description.values()):
+        return 32
+    return group_size
+
+
 def _per_expert_nz_weights(weight: torch.Tensor) -> list[torch.Tensor]:
     """Split a batched MoE weight into per-expert clones tiled as FRACTAL_NZ.
 
@@ -111,7 +120,7 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         require_mx_weight_format(WeightFormat.MXFP8)
         vllm_config = get_current_vllm_config()
         quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
-        self.group_size = quant_description.get("group_size", 32)
+        self.group_size = _mxfp8_group_size(quant_description)
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
 
     def prepare_layer_for_parallel_weight_load(
@@ -434,7 +443,7 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         require_mx_weight_format(WeightFormat.MXFP8)
         vllm_config = get_current_vllm_config()
         quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
-        self.group_size = quant_description.get("group_size", 32)
+        self.group_size = _mxfp8_group_size(quant_description)
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
         self._dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
         self._act_quant_scale_alg = self._dynamic_mx_quant_scale_alg

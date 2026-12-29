@@ -389,6 +389,10 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
     128-token logical block layout when reshaping their KV cache.
     """
 
+    # Each group maps its own kernel pages within the shared manager page.
+    # MXFP8 uses 512 tokens while the BF16 DFlash backend uses 128.
+    selects_kernel_blocks_per_attention_group = True
+
     @classmethod
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
         return mxfp_cache_spec(spec)

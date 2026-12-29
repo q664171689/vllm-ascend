@@ -702,6 +702,12 @@ class NPUWorker(GPUWorker):
 
         torch.npu.set_device(device)
         self._configure_op_early_start()
+        import os as _q397_os
+        if _q397_os.getenv("Q397_A6_NATIVE_PACK") == "1":
+            from vllm_ascend.worker.v2.sample.penalties import _get_a6_pack_weights
+            _get_a6_pack_weights(torch.device("npu", torch.npu.current_device()))
+            print("Q397: queue", _q397_os.getenv("TASK_QUEUE_ENABLE"), "early_start",
+                  get_ascend_config().enable_op_early_start, flush=True)
 
         # TODO: remove once the Step-3.7-Flash performance regression caused by
         # the torch/torch_npu upgrade is fixed upstream. It only reproduces on

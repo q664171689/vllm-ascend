@@ -307,8 +307,37 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         # SiTU needs the semantic FP4 dtype; ordinary GMM takes torch_npu's.
         return fp4_semantic_nz() if cls._is_situ(layer) else fp4_packed_nz()
 
+    @staticmethod
+    def _nz_expert_rows(weight: torch.Tensor) -> torch.Tensor:
+        # GMM holds a transposed, expert-major packed FP4 weight. Its
+        # original uint8 NZ storage is dense per expert for these A6 shapes.
+        # EPLB sends complete rows as opaque bytes, not reshaped NZ matrices.
+        w = weight.transpose(1, 2)
+        storage = w.untyped_storage()
+        nbytes = storage.nbytes()
+        if (w.dtype != torch.uint8 or tuple(w.shape) not in
+                ((128, 2048, 2048), (128, 4096, 512))
+                or w.storage_offset() != 0 or not w.is_contiguous()
+                or int(torch_npu.get_npu_format(w)) != ACL_FORMAT_FRACTAL_NZ
+                or nbytes != w.numel()):
+            raise ValueError(f"Unexpected A6 expert NZ layout: {w.shape}, {w.stride()}, {nbytes}")
+        width = nbytes // w.shape[0]
+        # The storage slice creates a distinct ND descriptor without copying.
+        rows = torch.empty(0, dtype=w.dtype, device=w.device).set_(
+            storage[:nbytes], 0, (w.shape[0], width), (width, 1))
+        if rows.data_ptr() != w.data_ptr() or int(torch_npu.get_npu_format(rows)) != 2:
+            raise RuntimeError("Expected a zero-copy ND byte alias for EPLB")
+        return rows
+
     @classmethod
     def get_eplb_weight_views(cls, layer: torch.nn.Module) -> list:
+        if getattr(layer, "_a6_eplb_packed_rows", False):
+            return [
+                cls._nz_expert_rows(layer.w13_weight),
+                cls._nz_expert_rows(layer.w2_weight),
+                layer.w13_weight_scale.transpose(1, 2),
+                layer.w2_weight_scale.transpose(1, 2),
+            ]
         if getattr(layer, "_deepgemm_mega_moe", None) is not None:
             return [layer.w13_weight, layer.w2_weight, layer.w13_weight_scale, layer.w2_weight_scale]
         if hasattr(layer, "w13_weight_list"):
@@ -346,7 +375,19 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             return
         # MegaMoe and EPLB share one canonical, non-transposed NZ list.
         # Evaluate after distributed initialization, when the EP group exists.
-        self.use_expert_weight_list = self.use_expert_weight_list or use_cann_megamoe(get_current_vllm_config())
+        config = get_current_vllm_config()
+        mega = use_cann_megamoe(config)
+        self.use_expert_weight_list = self.use_expert_weight_list or mega
+        # A6 aclnnGroupedMatmulWeightNz requires a single packed weight for split M.
+        # Use the existing packed NZ layout and its zero-copy EPLB weight
+        # views. Keep both GEMMs and the load balancer on the same storage.
+        if (self.use_expert_weight_list and not mega and not self._is_situ(layer)
+                and get_ascend_device_type() == AscendDeviceType.A6
+                and config.parallel_config.enable_eplb
+                and config.parallel_config.tensor_parallel_size == 4
+                and layer.w13_weight.shape[0] == 128):
+            self.use_expert_weight_list = False
+            layer._a6_eplb_packed_rows = True
         if not hasattr(layer, "_mxfp4_original_shapes"):
             layer._mxfp4_original_shapes = {
                 "w13_weight": tuple(layer.w13_weight.data.shape),

@@ -18,6 +18,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import os
 import torch
 from vllm.triton_utils import tl, triton
 
@@ -256,6 +257,26 @@ def _pack_prompt_bin_mask_kernel(
         tl.store(prompt_bin_mask_ptr + req_state_idx * prompt_bin_mask_stride + words, packed, mask=word_mask)
 
 
+
+_a6_pack_weights = {}
+
+def _get_a6_pack_weights(device):
+    key = str(torch.device(device))
+    if key not in _a6_pack_weights:
+        _a6_pack_weights[key] = torch.tensor(
+            [2**i for i in range(31)] + [-2147483648],
+            dtype=torch.int32, device=device)
+        print("Q397: initialized mask weights", key, flush=True)
+    return _a6_pack_weights[key]
+
+
+def _pack_prompt_bin_mask_native(prompt_flag, expanded_idx_mapping, prompt_bin_mask):
+    masks = _get_a6_pack_weights(prompt_flag.device)
+    rows = prompt_flag.reshape(prompt_flag.shape[0], -1, 32).to(torch.int32)
+    packed = (rows * masks).sum(dim=-1, dtype=torch.int32)
+    prompt_bin_mask[expanded_idx_mapping] = packed
+
+
 def bincount(
     expanded_idx_mapping: torch.Tensor,
     all_token_ids: torch.Tensor,
@@ -294,6 +315,9 @@ def bincount(
             num_token_blocks,
             BLOCK_SIZE=BLOCK_SIZE,
         )
+    if os.getenv("Q397_A6_NATIVE_PACK") == "1":
+        _pack_prompt_bin_mask_native(prompt_flag, expanded_idx_mapping, prompt_bin_mask)
+        return
     prompt_flag_words = prompt_flag.view(torch.int32)
     _pack_prompt_bin_mask_kernel[(min(vector_cores, num_requests * num_word_blocks),)](
         expanded_idx_mapping,

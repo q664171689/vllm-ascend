@@ -16,6 +16,8 @@
 #
 
 from enum import IntEnum
+from functools import lru_cache
+from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -34,11 +36,48 @@ from vllm_ascend.utils import (
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization import QuantizationConfig
 
-# TODO(zzzzzz198): Currently three formats(float8_e8m0fnu, float4_e2m1fn_x2, hifloat8) have to be
-# specified for some operators like GMM in Ascend950, while float8_e4m3fn does not. Remove these
-# filterations when operators allow to pass data with these three dtypes directly.
-QUANT_DTYPES = (torch_npu.float4_e2m1fn_x2, torch_npu.hifloat8)
-SCALE_DTYPES = (torch_npu.float8_e8m0fnu,)
+# Older torch_npu builds still need to import the non-HiFloat4 schemes.
+HIFLOAT4_X2_DTYPE = getattr(torch_npu, "hifloat4_x2", None)
+HIFLOAT4_SCALE_DTYPE = getattr(torch_npu, "hifloat4_scale", None)
+QUANT_DTYPES = tuple(d for d in (torch_npu.float4_e2m1fn_x2, torch_npu.hifloat8, HIFLOAT4_X2_DTYPE) if d is not None)
+SCALE_DTYPES = tuple(d for d in (torch_npu.float8_e8m0fnu, HIFLOAT4_SCALE_DTYPE) if d is not None)
+
+
+@lru_cache
+def get_hif4_op(name: str):
+    """Use the matching CANN ops-nn wrappers for packed U8 and F32 outputs."""
+    try:
+        import_module("cann_ops_nn")
+        return getattr(torch.ops.cann_ops_nn, name)
+    except (ImportError, AttributeError, OSError) as exc:
+        raise RuntimeError(f"W4A4_HIFP4 requires cann_ops_nn.{name} from a matching CANN build") from exc
+
+
+def hif4_dynamic_quant(hidden_states: torch.Tensor, axis: int = -1) -> tuple[torch.Tensor, torch.Tensor]:
+    return get_hif4_op("dynamic_hi_f4_quant")(hidden_states, axis=axis)
+
+
+def hif4_swiglu_quant(
+    hidden_states: torch.Tensor,
+    *,
+    activate_dim: int = -1,
+    activate_left: bool = True,
+    swiglu_mode: int = 0,
+    clamp_limit: float,
+    glu_alpha: float = 1.702,
+    glu_bias: float = 1.0,
+    axis: int = -1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return get_hif4_op("swiglu_hi_f4_quant")(
+        hidden_states,
+        activate_dim=activate_dim,
+        activate_left=activate_left,
+        swiglu_mode=swiglu_mode,
+        clamp_limit=clamp_limit,
+        glu_alpha=glu_alpha,
+        glu_bias=glu_bias,
+        axis=axis,
+    )
 
 
 def is_fused_moe_layer(layer: torch.nn.Module) -> bool:

@@ -2303,6 +2303,14 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
     validated with the A6 kernels.
     """
 
+    @classmethod
+    def reshape_and_cache(cls, key, value, key_cache, value_cache, slot_mapping, use_bnsd=False):
+        # A6 CANN 9.3 rejects NHSD. Keep the BF16 HND page layout for Mooncake.
+        if use_bnsd and key_cache.ndim == 4 and key_cache.dtype == torch.bfloat16:
+            from vllm_ascend.ops.triton.a6_pd_hnd import store_hnd_kv
+            return store_hnd_kv(key, value, key_cache, value_cache, slot_mapping)
+        return super().reshape_and_cache(key, value, key_cache, value_cache, slot_mapping, use_bnsd)
+
     @staticmethod
     def npu_moe_init_routing(
         hidden_states,
