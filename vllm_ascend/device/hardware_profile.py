@@ -123,6 +123,8 @@ class HardwareCapability(Enum):
     FLA_GDN_PREFILL = auto()
     # FLA recurrentGDN V2 can fuse Q/K L2 norm, gate and beta sigmoid.
     FLA_GDN_RECURRENT_FUSION = auto()
+    # Mixed Cube/Vector GDN verification and grouped AIV commit on A3.
+    GDN_RECOVERSSM_ASCENDC = auto()
     # Hardware eligibility for A5 chunk32.
     FLA_GDN_PREFILL_CHUNK32 = auto()
     # Enable the FP8/C8 attention KV-cache ABI and matching attention preprocess paths.
@@ -191,6 +193,8 @@ class HardwareCapability(Enum):
     SFA_NOPE_PROLOG_V3 = auto()
     # Allow MLAPO with native floating-point projection weights, not only quantized weights.
     MLAPO_NATIVE_WEIGHTS = auto()
+    # Overlap replicated shared experts with dispatch-FFN-combine.
+    FUSED_MC2_SHARED_EXPERT_OVERLAP = auto()
     # Accept ``fullmesh_v2`` as the MC2 communication algorithm.
     MC2_FULLMESH_V2_COMM = auto()
     # Accept hierarchical MC2 communication, subject to its expert-count constraints.
@@ -208,6 +212,8 @@ class HardwareCapability(Enum):
     # communication, returning the SP token shard.
     MM_REDUCE_SCATTER_BF16 = auto()
     NPUGRAPH_EX = auto()
+    # Filter compact FP32 candidates with ordered full-vocabulary recovery.
+    COMPACT_TOP_K_TOP_P = auto()
     # Use ``torch_npu.npu_top_k_top_p`` for sampling instead of pytorch fallback.
     NPU_TOP_K_TOP_P = auto()
     # Allow shared paged-attention decode when graph mode, shape, and model checks pass.
@@ -292,6 +298,7 @@ class FlashAttentionNpu3Model(Enum):
     STEP5 = auto()
     QWEN = auto()
     QWEN3 = auto()
+    DFLASH = auto()
 
 
 class CPUBindingMode(Enum):
@@ -450,6 +457,7 @@ _STANDARD_CAPABILITIES = frozenset(
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.GMM1_SITU_QUANT_MSD,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
+    HardwareCapability.GDN_RECOVERSSM_ASCENDC,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
     HardwareCapability.KDA_CHUNKED_VERIFY,
     HardwareCapability.KDA_PCP_PACKED_OUTPUT,
@@ -504,7 +512,12 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         AscendDeviceType.A3: HardwareProfile(
             _device_type=AscendDeviceType.A3,
             flash_attn_npu_3_models=frozenset(
-                {FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}
+                {
+                    FlashAttentionNpu3Model.MINIMAX,
+                    FlashAttentionNpu3Model.QWEN,
+                    FlashAttentionNpu3Model.QWEN3,
+                    FlashAttentionNpu3Model.DFLASH,
+                }
             ),
             attention_backend_family=AttentionBackendFamily.STANDARD,
             cpu_binding_mode=CPUBindingMode.GLOBAL_SLICE,
@@ -519,6 +532,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             native_weight_formats=_INT4_WEIGHT_FORMATS,
             capabilities=_A3_CAPABILITIES
             | {
+                HardwareCapability.COMPACT_TOP_K_TOP_P,
                 HardwareCapability.KIMI_DECODE_FUSED_OPS,
                 HardwareCapability.CANN_MEGAMOE,
                 HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
@@ -526,6 +540,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.GLM_DSA_PACKED_INT8_QSFA,
                 HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
                 HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
+                HardwareCapability.FUSED_MC2_SHARED_EXPERT_OVERLAP,
                 HardwareCapability.NPU_TOP_K_TOP_P,
                 HardwareCapability.QFA_INT8_PAGED_ATTENTION,
             },

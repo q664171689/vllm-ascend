@@ -75,8 +75,10 @@ _EXPECTED_CAPABILITIES = {
     | {
         HardwareCapability.GMM1_SITU_QUANT_MSD,
         HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
+        HardwareCapability.GDN_RECOVERSSM_ASCENDC,
         HardwareCapability.ENGRAM_ROTATED_GATE,
         HardwareCapability.KDA_INT8_QUANT_OVERLAP,
+        HardwareCapability.COMPACT_TOP_K_TOP_P,
         HardwareCapability.KIMI_DECODE_FUSED_OPS,
         HardwareCapability.KDA_CHUNKED_VERIFY,
         HardwareCapability.KDA_PCP_PACKED_OUTPUT,
@@ -94,6 +96,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.GLM_DSA_PACKED_INT8_QSFA,
         HardwareCapability.QFA_INT8_PAGED_ATTENTION,
         HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
+        HardwareCapability.FUSED_MC2_SHARED_EXPERT_OVERLAP,
         HardwareCapability.NPU_TOP_K_TOP_P,
         HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
         HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
@@ -375,7 +378,14 @@ def test_every_device_type_has_a_profile() -> None:
         (AscendDeviceType.A2, frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN})),
         (
             AscendDeviceType.A3,
-            frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}),
+            frozenset(
+                {
+                    FlashAttentionNpu3Model.MINIMAX,
+                    FlashAttentionNpu3Model.QWEN,
+                    FlashAttentionNpu3Model.QWEN3,
+                    FlashAttentionNpu3Model.DFLASH,
+                }
+            ),
         ),
         (AscendDeviceType.A5, frozenset({FlashAttentionNpu3Model.STEP5})),
         (AscendDeviceType._310P, frozenset()),

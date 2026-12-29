@@ -56,6 +56,13 @@ set(VLLM_ASCEND_CUSTOM_OP
     ${KERNEL_FILES}
 )
 
+# Mixed Cube/Vector RecoverSSM kernels are validated on A3 only.
+if(SOC_VERSION MATCHES "ascend910_93.*")
+    list(APPEND VLLM_ASCEND_CUSTOM_OP
+         ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/gdn_recoverssm/verify.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/gdn_recoverssm/commit.cpp)
+endif()
+
 if(SOC_VERSION MATCHES "ascend950")
     message(STATUS "Hardware ${SOC_VERSION} detected: skip vllm_ascend_kernels compile")
 else()
@@ -92,6 +99,7 @@ endif()
 
 # Sparse KV cache offloading is currently supported on Atlas A3 only.
 if(SOC_VERSION MATCHES "ascend910_93.*")
+  list(APPEND VLLM_ASCEND_SRC ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/gdn_recoverssm/binding.cpp)
   find_package(OpenMP REQUIRED)
 endif()
 
@@ -246,6 +254,27 @@ else()
 endif()
 
 target_link_options(vllm_ascend_C PRIVATE "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/_cann_ops_custom/vendors/custom_transformer/op_api/lib")
+
+# The optional sampling path calls ACLNN directly on the ordered PTA queue.
+# Keep the standard sampler available with toolkits lacking this API.
+if(SOC_VERSION MATCHES "ascend910_93.*")
+  include(CMakePushCheckState)
+  cmake_push_check_state()
+  list(APPEND CMAKE_REQUIRED_LIBRARIES opapi_nn nnopbase)
+  check_cxx_source_compiles("
+    #include <aclnnop/aclnn_apply_top_k_top_p.h>
+    int main() {
+      auto volatile query = &aclnnApplyTopKTopPGetWorkspaceSize;
+      auto volatile run = &aclnnApplyTopKTopP;
+      return !query || !run;
+    }
+  " HAVE_ACLNN_APPLY_TOP_K_TOP_P)
+  cmake_pop_check_state()
+  if(HAVE_ACLNN_APPLY_TOP_K_TOP_P)
+    target_sources(vllm_ascend_C PRIVATE csrc/sampling/topk_topp_recover.cpp)
+    target_link_libraries(vllm_ascend_C PRIVATE opapi_nn nnopbase)
+  endif()
+endif()
 
 # A3 shared host Engram uses the optional CANN Fabric-handle API.
 if(SOC_VERSION MATCHES "ascend910_93.*")

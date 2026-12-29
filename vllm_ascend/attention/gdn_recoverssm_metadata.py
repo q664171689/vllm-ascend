@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GDN backend for the shared RecoverSSM metadata lifecycle."""
 
-from dataclasses import dataclass, field, fields
+from copy import copy
+from dataclasses import dataclass, field, fields, replace
 
 import torch
 from vllm.config import VllmConfig
@@ -51,6 +52,9 @@ class AscendGDNRecoverSSMMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
         repr=False,
         compare=False,
     )
+
+    mega_decode_page_ids: torch.Tensor | None = None
+    mega_decode_tokens_contiguous: bool = False
 
     def commit_recoverssm_state(
         self,
@@ -109,6 +113,57 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._checkpoint_indices = torch.empty_like(self._ones)
         self._context: GDNRecoverSSMCommitContext | None = None
         self._capturing = False
+
+        # One checkpoint column per request. Keep the generic GDN layout
+        # cache disabled: it assumes K+1 independent state slots.
+        spec = getattr(vllm_config, "speculative_config", None)
+        self.share_recover_decode = (
+            getattr(spec, "method", None) == "dflash"
+            and not getattr(spec, "enable_adaptive_verification", False)
+            and self.use_full_cuda_graph
+            and self.use_spec_decode
+            and not self._ascend_gdn_checkpoints
+            and vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and get_mamba_cache_mode(vllm_config.cache_config) == "align"
+            and self._num_mamba_speculative_blocks == 0
+        )
+        if self.share_recover_decode:
+            # Load Triton only for workers using the graph update path.
+            from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
+
+            self.mamba_aligned_state_indices: torch.Tensor | None = None
+            self.graph_state_updater = GDNGraphStateUpdater()
+
+    def reuse_recover_decode(
+        self,
+        leader: AscendGDNRecoverSSMMetadata,
+        block_table: torch.Tensor,
+        writes: list,
+    ) -> AscendGDNRecoverSSMMetadata:
+        """Reuse request layout only. State pages and conv/commit bindings are group-local."""
+        commit = leader.recoverssm_commit
+        assert commit is not None and commit.request_indices is None
+        assert leader.num_decodes == leader.num_prefills == 0
+        assert self.mamba_aligned_state_indices is not None
+        assert self.mamba_aligned_state_indices.shape[1] == 1
+        rows = leader.spec_state_indices_tensor.shape[0]
+        dest = self.spec_state_indices_tensor
+        # Replicate the parent's broadcast copy without one launch per group.
+        source = self.mamba_aligned_state_indices.expand(-1, dest.shape[1])
+        writes.append((source, dest, leader.num_spec_decodes, rows, self._SPEC_GRAPH_PAD_SLOT_ID, None))
+        states = dest[:rows, :1]
+        result = copy(leader)
+        result.spec_state_indices_tensor = states
+        result.recoverssm_context = self._get_context()
+        result.recoverssm_commit = replace(commit, state_indices=states, block_table=block_table)
+        spec = getattr(leader, "spec_decode_metadata", None)
+        if spec is not None:
+            conv = spec.spec_causal_conv1d
+            conv_rows = conv.query_start_loc.shape[0] - 1
+            result.spec_decode_metadata = replace(
+                spec, spec_causal_conv1d=replace(conv, cache_indices=states[:conv_rows, 0])
+            )
+        return result
 
     def build(
         self,
@@ -189,7 +244,44 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             recoverssm_context=(self._get_context() if commit is not None else None),
         )
         self._attach_ascend_metadata(result_meta, meta, base, common_attn_metadata)
+        if commit is not None and not result_meta.num_prefills and not result_meta.num_decodes:
+            if self.vllm_config.additional_config.get("enable_mega_gdn_decode", False):
+                # The builder already refreshes this contiguous column before each replay.
+                result_meta.mega_decode_page_ids = self._checkpoint_indices[: result_meta.num_spec_decodes]
+                if not self._capturing:
+                    self._mark_mega_decode_contiguous(result_meta, m)
         return result_meta
+
+    @staticmethod
+    def _mark_mega_decode_contiguous(meta, common_attn_metadata) -> None:
+        n = meta.num_spec_decodes
+        if n <= 0:
+            return
+        if not (
+            meta.num_prefills == 0
+            and meta.num_decodes == 0
+            and meta.num_prefill_tokens == 0
+            and meta.num_decode_tokens == 0
+            and n == common_attn_metadata.num_reqs
+            and meta.num_spec_decode_tokens == common_attn_metadata.num_actual_tokens
+            and meta.spec_token_indx is not None
+            and meta.spec_token_indx.numel() == meta.num_spec_decode_tokens
+            and (meta.non_spec_token_indx is None or meta.non_spec_token_indx.numel() == 0)
+        ):
+            return
+        # The upstream all-spec branch constructs spec_token_indx = arange(T).
+        # CPU offsets also exclude graph padding/empty requests without a D2H.
+        starts = common_attn_metadata.query_start_loc_cpu
+        if starts.device.type != "cpu":
+            return
+        starts = starts[: n + 1]
+        if (
+            starts.numel() == n + 1
+            and starts[0].item() == 0
+            and starts[-1].item() == meta.num_spec_decode_tokens
+            and bool(torch.all(starts[1:] > starts[:-1]))
+        ):
+            meta.mega_decode_tokens_contiguous = True
 
     @staticmethod
     def _attach_ascend_metadata(

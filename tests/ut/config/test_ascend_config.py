@@ -2458,6 +2458,20 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_compact_topk_topp_requires_supported_hardware(self, mock_fix):
+        vc = VllmConfig()
+        with patch(
+            "vllm_ascend.ascend_config.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A2),
+        ):
+            self.assertFalse(init_ascend_config(vc).enable_compact_topk_topp)
+            clear_ascend_config()
+            vc.additional_config = {"enable_compact_topk_topp": True}
+            with self.assertRaisesRegex(ValueError, "enable_compact_topk_topp requires A3"):
+                init_ascend_config(vc)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     @patch.dict(os.environ, {"VLLM_ASCEND_KVPOOL_RANGE_DEBUG": "1"})
     def test_kv_pool_range_debug_defaults_off_without_env_fallback(self, mock_fix):
         vc = VllmConfig()
@@ -2566,6 +2580,34 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         # The rollback forces _MEGA_MOE_SUPPORTED=False, so the fused path
         # routes to dispatch_ffn_combine instead of mega_moe.
         self.assertFalse(is_mega_moe_supported())
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_fused_mc2_shared_overlap_requires_replicated_weights(self, mock_fix):
+        for device, ep, tp, replicated, overlap, expected in (
+            (AscendDeviceType.A3, True, 2, True, True, True),
+            (AscendDeviceType.A3, True, 2, True, False, False),
+            (AscendDeviceType.A3, True, 2, False, True, False),
+            (AscendDeviceType.A3, False, 2, True, True, False),
+            (AscendDeviceType.A3, True, 1, True, True, False),
+            (AscendDeviceType.A2, True, 2, True, True, False),
+        ):
+            with self.subTest(device=device, ep=ep, tp=tp, replicated=replicated, overlap=overlap):
+                clear_ascend_config()
+                vc = VllmConfig()
+                vc.parallel_config.enable_expert_parallel = ep
+                vc.parallel_config.tensor_parallel_size = tp
+                vc.parallel_config.data_parallel_size = 2
+                vc.additional_config = {
+                    "enable_fused_mc2": 1,
+                    "enable_shared_expert_dp": replicated,
+                    "multistream_overlap_shared_expert": overlap,
+                }
+                with patch(
+                    "vllm_ascend.ascend_config.get_current_hardware_profile", return_value=get_hardware_profile(device)
+                ):
+                    config = init_ascend_config(vc)
+                self.assertEqual((config.enable_fused_mc2, config.multistream_overlap_shared_expert), (1, expected))
 
     @_clean_up
     @patch("vllm_ascend.ascend_config._MEGA_MOE_SUPPORTED", None)

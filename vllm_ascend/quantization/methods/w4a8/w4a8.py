@@ -43,6 +43,20 @@ from vllm_ascend.utils import (
 
 from ..base import AscendLinearScheme, AscendMoEScheme, PreparedLinearInput, QuantType
 from ..registry import register_scheme
+from .pack_mega import pack_expert
+from vllm_ascend.ascend_config import get_ascend_config
+
+
+def _pack_routed_experts(weight, shape):
+    if tuple(weight.shape) != shape or weight.dtype != torch.int8:
+        raise ValueError(f"Unsupported MegaMoE shape or dtype: {weight.shape}, {weight.dtype}")
+    raw = weight.detach().cpu().contiguous().numpy()
+    for expert in raw:
+        expert[:] = pack_expert(expert)
+    weight.copy_(torch.from_numpy(raw))
+
+
+
 
 ACL_FORMAT_FRACTAL_NZ_C0_16 = 50
 _MODELSLIM_SCALE_BIAS_PARTITIONS = 16
@@ -234,6 +248,8 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
         moe_comm_method = _EXTRA_CTX.moe_comm_method
+        if getattr(layer, "packed_ep16_weights", False) and not getattr(moe_comm_method, "packed_megamoe", False):
+            raise RuntimeError("Refusing standard GMM with packed W4A8 experts")
         return moe_comm_method.fused_experts(
             fused_experts_input=build_fused_experts_input(
                 hidden_states=x,
@@ -329,6 +345,13 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             self.process_weights_after_loading_compressed_tensors(layer)
         else:
             self.process_weights_after_loading_modelslim(layer)
+        if get_ascend_config().enable_packed_megamoe:
+            if not use_cann_megamoe(get_current_vllm_config()) or not self.use_expert_weight_list:
+                raise RuntimeError("Expected CANN MegaMoE with dynamic EPLB expert lists")
+            _pack_routed_experts(layer.w13_weight.data, (33, 4096, 1024))
+            _pack_routed_experts(layer.w2_weight.data, (33, 1024, 2048))
+            layer.packed_ep16_weights = True
+            print("EP16_PACKED", layer.layer_name, flush=True)
         # The W4A8 MoE kernels require NZ, including in batch-invariant mode.
         # Keep this operator requirement local; other weights retain their policy.
         layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, ACL_FORMAT_FRACTAL_NZ)

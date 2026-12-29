@@ -71,7 +71,7 @@ _COPY_BLOCK_SIZE = 1024
 _PREPROCESS_BLOCK_SIZE = 256
 
 
-def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]]):
+def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]], *, share_recover: bool = False):
     """Keep one full build per compatible GDN spec and preserve cache-group indices."""
     leaders: dict[tuple[KVCacheSpec, type[AscendGDNAttentionMetadataBuilder]], tuple[str, GDNGraphStateUpdater]] = {}
     followers = []
@@ -83,7 +83,10 @@ def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]]):
             # Hook owners must stay in the build loop so their hooks are collected.
             if (
                 isinstance(builder, AscendGDNAttentionMetadataBuilder)
-                and builder.supports_update_block_table
+                and (
+                    builder.supports_update_block_table
+                    or (share_recover and getattr(builder, "share_recover_decode", False))
+                )
                 and not callable(getattr(builder, "prepare_step_metadata", None))
             ):
                 key = (group.kv_cache_spec, type(builder))
@@ -557,6 +560,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
+        all_spec_decode = for_capture
         num_scheduled_spec_tokens = self.vllm_config.num_scheduled_spec_tokens
         # PCP local SFA rows can repeat or omit requests. Only the global
         # Mamba pass consumes the per-request draft counts retained by vLLM #75226.
@@ -584,7 +588,8 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             num_decode_draft_tokens_np[: input_batch.num_reqs] = np.where(
                 spec_decode_mask, num_draft_tokens_per_req[: input_batch.num_reqs], -1
             )
-            if cudagraph_mode == CUDAGraphMode.FULL and num_reqs > input_batch.num_reqs and spec_decode_mask.all():
+            all_spec_decode = cudagraph_mode == CUDAGraphMode.FULL and bool(spec_decode_mask.all())
+            if all_spec_decode and num_reqs > input_batch.num_reqs:
                 padded_query_lens = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])[input_batch.num_reqs :]
                 expected_query_len = num_scheduled_spec_tokens + 1
                 if np.all(padded_query_lens == expected_query_len):
@@ -620,7 +625,16 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             max_query_len = input_batch.num_scheduled_tokens.max().item()
         build_groups, followers = attn_groups, []
         if pcp_context is None and len(attn_groups) > 1:
-            build_groups, followers = _partition_gdn_groups(attn_groups)
+            # Keep mixed batches and zero-length decode rows on the per-group path.
+            # Graph capture and replay must bind the same group-local buffers.
+            share_recover = (
+                self.mamba_prefix_caching
+                and num_scheduled_spec_tokens > 0
+                and input_batch.num_reqs > 0
+                and max_query_len <= num_scheduled_spec_tokens + 1
+                and all_spec_decode
+            )
+            build_groups, followers = _partition_gdn_groups(attn_groups, share_recover=share_recover)
 
         pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None
         if followers:
@@ -631,16 +645,21 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 conv_updates: dict[GDNGraphStateUpdater, list] = defaultdict(list)
                 pending: dict[GDNGraphStateUpdater, list] = defaultdict(list)
                 for group_id, group, builder, (first_layer, updater) in followers:
-                    updated = builder.update_block_table(
-                        metadata[first_layer],
-                        group.map_to_kernel_block_table(block_tables[group_id]),
-                        slot_mappings[group_id],
-                        graph_state_updates=graph_updates[updater],
-                        conv_index_updates=conv_updates[updater],
-                        defer_finalize=builder.batch_follower_finalize,
-                    )
-                    if builder.batch_follower_finalize:
-                        pending[updater].append((builder, updated))
+                    table = group.map_to_kernel_block_table(block_tables[group_id])
+                    writes = graph_updates[updater]
+                    if getattr(builder, "share_recover_decode", False):
+                        updated = builder.reuse_recover_decode(metadata[first_layer], table, writes)
+                    else:
+                        updated = builder.update_block_table(
+                            metadata[first_layer],
+                            table,
+                            slot_mappings[group_id],
+                            graph_state_updates=writes,
+                            conv_index_updates=conv_updates[updater],
+                            defer_finalize=builder.batch_follower_finalize,
+                        )
+                        if builder.batch_follower_finalize:
+                            pending[updater].append((builder, updated))
                     for layer_name in group.layer_names:
                         metadata[layer_name] = updated
                 for updater, updates in graph_updates.items():
@@ -673,6 +692,14 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
             parallel_config=self.vllm_config.parallel_config,
             seq_lens_np=input_batch.seq_lens_np,
+            has_exact_decode_lengths=(
+                getattr(input_batch, "has_exact_decode_lengths", False) is True
+                and not for_capture
+                and pcp_context is None
+                and cudagraph_mode == CUDAGraphMode.FULL
+                and num_decode_draft_tokens_cpu is not None
+                and bool((num_decode_draft_tokens_cpu[: input_batch.num_reqs].numpy() >= 0).all())
+            ),
             positions=input_batch.positions,
             attn_state=input_batch.attn_state,
             model_specific_attn_metadata=self.with_idle_dp_attn_metadata(model_specific_metadata),

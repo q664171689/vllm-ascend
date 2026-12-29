@@ -200,6 +200,7 @@ class AscendSharedExperts:
         self.lora_context = None
         ascend_config = get_ascend_config()
         self.multistream_overlap = ascend_config.multistream_overlap_shared_expert
+        self._overlap_output_gate = self.multistream_overlap and ascend_config.enable_fused_mc2 == 1
         self.enable_block_fp8_swiglu_mx = False
         self.weights_replicated = ascend_config.enable_shared_expert_dp
         self.finegrained_tp_group = None
@@ -845,18 +846,22 @@ class AscendSharedExperts:
         hidden_states: torch.Tensor,
         down_input: LinearInput,
         routed_output: PendingRoutedOutput | None = None,
+        gate_out: torch.Tensor | None = None,
     ):
         shared_out, _ = self.layer.down_proj(down_input)  # type: ignore
-        return self._apply_output_gate(
-            hidden_states, shared_out, **({"routed_output": routed_output} if routed_output is not None else {})
-        )
+        return self._apply_output_gate(hidden_states, shared_out, routed_output, gate_out)
 
     def _apply_output_gate(
-        self, hidden_states: torch.Tensor, shared_out: torch.Tensor, routed_output: PendingRoutedOutput | None = None
+        self,
+        hidden_states: torch.Tensor,
+        shared_out: torch.Tensor,
+        routed_output: PendingRoutedOutput | None = None,
+        gate_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # Qwen3-Next specific gating mechanism
         if hasattr(self.layer, "expert_gate") and self.layer.expert_gate is not None:
-            gate_out, _ = self.layer.expert_gate(hidden_states)  # type: ignore
+            if gate_out is None:
+                gate_out, _ = self.layer.expert_gate(hidden_states)  # type: ignore
             if routed_output is not None:
                 # Lazy loading avoids initializing Triton for models without
                 # gated shared experts. The runner has checked reductions.
@@ -1407,6 +1412,19 @@ class AscendSharedExperts:
             milestones.shared_activation_overlap_start,
             "shared_activation_overlap_start",
         )
+        # The scalar gate reads only the input. Issue it after Gate-Up, before
+        # SwiGLU waits for vector cores. Only the final add needs routed output.
+        gate_out = None
+        if (
+            self._overlap_output_gate
+            and submitted_gate_up.routed_output is not None
+            and submitted_gate_up.path is SharedExpertMLPPath.LINEAR_WRAPPER
+            and not milestones.has_fine_grained_stage_events
+            and not has_lora(self.lora_context)
+            and getattr(self.layer, "expert_gate", None) is not None
+        ):
+            gate_out, _ = self.layer.expert_gate(submitted_gate_up.hidden_states)
+
         # All staged backends place activation/quantization alongside routed
         # GMM2. The Down matmul remains behind combine.
         if submitted_gate_up.path is SharedExpertMLPPath.W8A8_MXFP_LINEAR:
@@ -1423,7 +1441,7 @@ class AscendSharedExperts:
             submitted_gate_up.hidden_states,
             down_input,
             **(
-                {"routed_output": submitted_gate_up.routed_output}
+                {"routed_output": submitted_gate_up.routed_output, "gate_out": gate_out}
                 if submitted_gate_up.routed_output is not None
                 else {}
             ),

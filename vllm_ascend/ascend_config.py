@@ -908,6 +908,7 @@ class AscendConfig:
             get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
         )
     )
+    enable_compact_topk_topp: bool = False
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
@@ -948,6 +949,8 @@ class AscendConfig:
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_mc2: int = 0
+    # Test-only EP16 W4A8 layout. Requires matching private A3 kernel.
+    enable_packed_megamoe: bool = False
     # Derived from enable_fused_mc2=3: MegaMoE runs the shared expert inside
     # the operator instead of the separate shared-expert forward. enable_fused_mc2=2
     # keeps the shared expert separate. Internal flag, not user-settable.
@@ -988,6 +991,9 @@ class AscendConfig:
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
 
+    enable_mega_gdn_decode: bool = False
+    """Use FlashInfer Mega GDN on A3 for Qwen3.6-35B TP1/2/4 or Qwen3.5-397B TP2 speculative decode."""
+
     # ---- derived fields: sentinel default, after-validator overwrites ----
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit
     # numerical equivalence and performance are qualified on supported NPUs.
@@ -1013,6 +1019,10 @@ class AscendConfig:
 
     @model_validator(mode="after")
     def _validate_user_inputs(self):
+        if self.enable_compact_topk_topp and not get_current_hardware_profile().supports(
+            HardwareCapability.COMPACT_TOP_K_TOP_P
+        ):
+            raise ValueError("enable_compact_topk_topp requires A3")
         if self.force_eplb_peak_to_mean > 1.0 and not self.enable_force_eplb:
             raise ValueError("force_eplb_peak_to_mean > 1 requires enable_force_eplb=true")
         if self.weight_nz_mode not in (0, 1, 2):
@@ -1029,7 +1039,11 @@ class AscendConfig:
         # We will first roll back the megamoe internally and keep `enable_fused_mc2=2`
         # to enable the megamoe for testing capabilities.
         # These codes will be removed after megamoe is ready.
-        if self.enable_fused_mc2 in (0, 1):
+        if self.enable_packed_megamoe:
+            if self.enable_fused_mc2 != 0 or importlib.util.find_spec("cann_ops_transformer") is None:
+                raise ValueError("Packed MegaMoE needs MC0 and cann_ops_transformer")
+            self._megamoe_supported = True
+        elif self.enable_fused_mc2 in (0, 1):
             # When enable_fused_mc2=1, roll back to dispatch_ffn_combine.
             self._megamoe_supported = False
         elif self.enable_fused_mc2 in (2, 3):
@@ -1213,9 +1227,18 @@ class AscendConfig:
                 "enable_fused_mc2=3 requires the cann_ops_transformer package; "
                 "MegaMoe (and its shared-expert fusion) will be disabled."
             )
-        if (
-            self.enable_fused_mc2 == 1 or is_deepgemm_mega_moe_requested(vc)
-        ) and self.multistream_overlap_shared_expert:
+        # Replicated weights keep TP collectives off the shared stream. The
+        # fused routed op has no internal milestones, so the existing shared
+        # expert path waits only for the router and rejoins at the output.
+        can_overlap_dispatch = (
+            self.enable_shared_expert_dp
+            and not self._megamoe_supported
+            and not self.megamoe_shared_expert_fusion
+            and get_current_hardware_profile().supports(HardwareCapability.FUSED_MC2_SHARED_EXPERT_OVERLAP)
+        )
+        if self.multistream_overlap_shared_expert and (
+            (self.enable_fused_mc2 == 1 and not can_overlap_dispatch) or is_deepgemm_mega_moe_requested(vc)
+        ):
             self.multistream_overlap_shared_expert = False
             logger.warning_once(
                 "Fused MoE is incompatible with multistream_overlap_shared_expert. "
@@ -2290,6 +2313,11 @@ _INIT_VLLM_CONFIG: Any = None
 # Marks synchronous draft construction/loading for validation and config publication.
 # Nested scopes restore their caller's marker, including on failure.
 _DRAFT_CONFIG_CONTEXT: ContextVar[bool] = ContextVar("ascend_draft_config", default=False)
+
+
+def is_compact_topk_topp_enabled() -> bool:
+    # The sampler override can also be called outside an initialized worker.
+    return _ASCEND_CONFIG is not None and _ASCEND_CONFIG.enable_compact_topk_topp
 
 
 def is_draft_config_context() -> bool:

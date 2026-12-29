@@ -84,6 +84,7 @@
 #       requests simultaneously in a single scheduling session. This can impact the overall system throughput
 #       and performance in some scenarios.
 #    How：
+#       Use the scheduler's native local prefix lookup before connector loads.
 #       Set --additional-config '{"enable_balance_scheduling": true}' or
 #       set environmental variable VLLM_ASCEND_BALANCE_SCHEDULING=1 (deprecated).
 #    Related PR (if no, explain why):
@@ -280,6 +281,14 @@
 #   Use the native coordinator and manager grouping for prefix lookups.
 #   Align cache hits to compression boundaries of non-cacheable layers, and
 #   disable prefix caching when every group is private to the request.
+#
+# ** 9a. File: platform/patch_single_type_kv_cache_manager.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   Target: AscendKVCacheConfigBuilder.get_kv_cache_groups and KVCacheManager connector lookup on v0.35.0/v0.36.0.
+#   Why: Partial draft hits need window-aware lookup and a common attention boundary.
+#   How: Wrap grouping to select the DFlash window backport only for explicit --prefix-match-unit.
+#   Related PR: https://github.com/vllm-project/vllm/pull/67547 and vllm-project/vllm#66132
+#   Future plan: Drop the connector fix once all supported versions include #66132 and the window patch after #67547.
 #
 # ** 10a. File: platform/patch_mamba_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -924,10 +933,14 @@
 #       TP1/PCP16/DP1 with EP+EPLB). Meanwhile upstream `selector.py` still
 #       derives `use_pcp` from `prefill_context_parallel_size > 1` without
 #       checking `model_tag in ("dflash_head", "dspark_head")`.
+#       An all-causal DFlash draft can also share its target's selector
+#       cache key because the key omits the loader tag.
 #    How:
 #       Preserve physical `prefill_context_parallel_size` during
 #       `DFlashSpeculator.__init__`, and clear `use_pcp=False` before backend
 #       cache lookup when `model_tag in ("dflash_head", "dspark_head")`.
+#       Include the live model tag in the backend cache key so each role
+#       reuses its own selection even when the selector inputs match.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/65643
 #    Future Plan:
@@ -935,6 +948,8 @@
 #       vLLM merges #65643 and all supported vLLM versions preserve physical
 #       `prefill_context_parallel_size` in `DFlashSpeculator.__init__` and
 #       clear `use_pcp` for `dflash_head`/`dspark_head` in `selector.py`.
+#       Remove the extra key once the upstream backend cache key
+#       distinguishes the draft role from the target.
 #
 # ** 25. File: worker/patch_eagle_speculator.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

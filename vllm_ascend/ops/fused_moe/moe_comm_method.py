@@ -330,7 +330,8 @@ class FusedMC2CommImpl(MC2CommImpl):
         super().__init__(moe_config)
         self._mega_moe_hccl_state_stale = False
         self.enable_fused_mc2 = get_ascend_config().enable_fused_mc2
-        if self.enable_fused_mc2 == 1 and is_mega_moe_supported():
+        self.packed_megamoe = get_ascend_config().enable_packed_megamoe
+        if (self.packed_megamoe or self.enable_fused_mc2 == 1) and is_mega_moe_supported():
             self.mega_moe_symm_buffer = None
             self.get_symm_buffer_for_mega_moe, self.mega_moe = moe_utils.load_cann_mega_moe_ops()
             # TODO(ZT-AIA): Different CANN versions accept a different set of
@@ -734,7 +735,13 @@ class FusedMC2CommImpl(MC2CommImpl):
         )
 
         expert_tokens = None
-        if self.enable_fused_mc2 == 1:
+        if self.packed_megamoe:
+            if self.enable_fused_mc2 != 0 or not _EXTRA_CTX.use_mega_moe:
+                raise RuntimeError("Refuse packed expert fallback")
+            out, expert_tokens = self._apply_cann_mega_moe(
+                fused_experts_input, weights, is_decode_only_node=_EXTRA_CTX.is_decode_only_node
+            )
+        elif self.enable_fused_mc2 == 1:
             if _EXTRA_CTX.use_mega_moe:
                 out, expert_tokens = self._apply_cann_mega_moe(
                     fused_experts_input, weights, is_decode_only_node=_EXTRA_CTX.is_decode_only_node
