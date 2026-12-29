@@ -1,0 +1,454 @@
+--- a/arch22/moe_permute_prologue/moe_permute_prologue.hpp
++++ b/arch22/moe_permute_prologue/moe_permute_prologue.hpp
+@@ -237,6 +237,29 @@
+     void AccumulateExpertCount(AscendC::LocalTensor<int32_t>& accum, AscendC::GlobalTensor<int32_t>& expertCountPerCore,
+                                int64_t coreBegin, int64_t coreEnd)
+     {
++        // During the count pass the 2*hidden FP32 quantization scratch is idle.
++        // Fit 12 complete 528-element histograms (25344 B) into the existing 32768 B.
++        if constexpr (std::is_same_v<ElementDst, int8_t> && !TOKEN_MAJOR) {
++            if (params_.hidden == 4096 && params_.alignedNumExperts == 528 && params_.numTopk == 10 &&
++                params_.numTokens >= 96 && params_.numTokens <= 192 && coreNum == 40) {
++                constexpr int64_t batch = 12;
++                const int64_t stride = params_.alignedNumExperts;
++                auto counts = tmpBuffer.template ReinterpretCast<int32_t>();
++                for (int64_t start = coreBegin; start < coreEnd; start += batch) {
++                    const int64_t rows = coreEnd - start < batch ? coreEnd - start : batch;
++                    AscendC::DataCopy(counts, expertCountPerCore[start * stride], rows * stride);
++                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
++                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
++                    for (int64_t r = 0; r < rows; ++r) {
++                        AscendC::Add(accum, accum, counts[r * stride], stride);
++                        AscendC::PipeBarrier<PIPE_V>();
++                    }
++                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
++                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
++                }
++                return;
++            }
++        }
+         for (int64_t c = coreBegin; c < coreEnd; ++c) {
+             AscendC::DataCopy(coreExpertCount, expertCountPerCore[c * params_.alignedNumExperts],
+                               params_.alignedNumExperts);
+--- a/arch22/mega_moe_kernel_a3.hpp
++++ b/arch22/mega_moe_kernel_a3.hpp
+@@ -443,6 +443,18 @@
+
+     CATLASS_DEVICE void RunAicChunkRounds(Params const& params, int64_t chunkIdx)
+     {
++        // The W1 list is immutable, so fetch it before the routing tables become ready.
++        W1PrefetchRange earlyW1{};
++        if (GroupExpertReceives(params) && chunkIdx == 0) {
++            BlockMmad probe(resource);
++            const auto scratch = AlignUp(probe.GetL1EndOffset(), WEIGHT_L2_PREFETCH_CHUNK_BYTES);
++            if (scratch + WEIGHT_L2_PREFETCH_CHUNK_BYTES <= ArchTag::L1_SIZE) {
++                earlyW1 = WeightL2PrefetchAicRange(
++                    reinterpret_cast<GM_ADDR>(params.ptrB1), params.listLen != 1,
++                    WeightL2PrefetchBytesPerExpert<ElementB>(params.problemShape.k(), params.problemShape.n()),
++                    0U, 8U, resource.l1Buf.template GetBufferByByte<uint8_t>(scratch));
++            }
++        }
+         int64_t numRecvRounds = 1;
+         for (int64_t roundIdx = 0;; ++roundIdx) {
+             // 原 GMM1 入口的初始等待外移到轮级：rounds==1 时即 chunk cumsum/路由就绪信号，
+@@ -458,7 +470,8 @@
+                 AscendC::CrossCoreWaitFlag<0x2>(syncgmmIdx / CROSS_CORE_FLAG_MAX_SET_COUNT);
+             }
+             syncgmmIdx++;
+-            const auto w1PrefetchRangeThisRound = PrefetchFirstRoundW1(params, chunkIdx, roundIdx);
++            const auto w1PrefetchRangeThisRound = earlyW1.lastExpert && roundIdx == 0 ?
++                earlyW1 : PrefetchFirstRoundW1(params, chunkIdx, roundIdx);
+             if (roundIdx == 0) {
+                 numRecvRounds = ComputeNumRecvRounds(params);
+             }
+@@ -1487,12 +1500,20 @@
+         ++issued;
+     }
+
++    CATLASS_DEVICE static bool ActivationReady(Params const& params, uint32_t groupIdx)
++    {
++        if (GroupExpertReceives(params)) {
++            return groupIdx + 1 == 18 || groupIdx + 1 == 28 || groupIdx + 1 == params.expertPerRank;
++        }
++        return IsActivationBoundary<BatchedDispatch>(params, groupIdx);
++    }
++
+     CATLASS_DEVICE
+     void NotifyGmm1Expert(Params const& params, BlockMmad& blockMmad, uint32_t groupIdx, int32_t& syncLoopIdx,
+                           int64_t chunkIdx)
+     {
+         if constexpr (std::is_same_v<ElementB, AscendC::int4b_t>) {
+-            if (IsActivationBoundary<BatchedDispatch>(params, groupIdx)) {
++            if (ActivationReady(params, groupIdx)) {
+                 syncLoopIdx++;
+                 if constexpr (BlockMmad::DispatchPolicy::ASYNC) {
+                     blockMmad.SynchronizeBlock();
+@@ -1658,6 +1679,20 @@
+         }
+     }
+
++    // On A3 the ordinary receive loop assigns one vector core per peer.
++    // Five EP16 experts give each of the 40 vector cores two peer transfers.
++    CATLASS_DEVICE static bool GroupExpertReceives(Params const& params)
++    {
++        if constexpr (BatchedDispatch || DedupOn_ || COMPACT_INDEX_ROUTING ||
++                      !std::is_same_v<ElementB, AscendC::int4b_t>) {
++            return false;
++        }
++        return params.EP == 16 && params.expertPerRank == 33 && params.topK == 10 &&
++               params.problemShape.k() == 4096 && params.problemShape.n() == 2048 &&
++               params.problemShape.m() >= 96 && params.problemShape.m() <= 192 &&
++               params.sharedExpertNum == 0;
++    }
++
+     CATLASS_DEVICE
+     void GMM1(Params const& params, int64_t chunkIdx, W1PrefetchRange w1PrefetchRangeThisRound)
+     {
+@@ -1666,7 +1701,8 @@
+         BlockMmad blockMmad(resource);
+
+         uint32_t syncGroupIdx = BatchedDispatch ? params.expertPerRank : 0;
+-        const uint32_t readyExperts = UseDecodeFastPath<BatchedDispatch>(params) ? params.dispatchExpertBatch : 1U;
++        const uint32_t readyExperts = GroupExpertReceives(params) ? 5U :
++            (UseDecodeFastPath<BatchedDispatch>(params) ? params.dispatchExpertBatch : 1U);
+         int32_t syncLoopIdx = -1;
+
+         // 说明：原 GMM1 入口的 "等待 AIV 完成 cumsum" 初始等待已外移到 AIC operator() 的
+@@ -1724,7 +1760,7 @@
+     void WaitForGmm2Input(Params const& params, uint32_t groupIdx, uint32_t lastDequantExpertNum, int64_t chunkIdx)
+     {
+         if constexpr (std::is_same_v<ElementB, AscendC::int4b_t>) {
+-            if (groupIdx == 0 || IsActivationBoundary<BatchedDispatch>(params, groupIdx - 1)) {
++            if (groupIdx == 0 || ActivationReady(params, groupIdx - 1)) {
+                 AscendC::CrossCoreWaitFlag<0x2>(SYNCFLAGV2C + chunkIdx * PERMUTE_CHUNK_FLAG_STRIDE);
+             }
+         } else {
+@@ -2057,7 +2093,7 @@
+         if constexpr (std::is_same_v<ElementB, AscendC::int4b_t>) {
+             AccumulateSingleDequantRows(currentM, params.maxOutputSize, dequantSumTemp);
+
+-            if (IsActivationBoundary<BatchedDispatch>(params, groupIdx)) {
++            if (ActivationReady(params, groupIdx)) {
+                 nSyncSwiglu++;
+                 dequantSum[nSyncSwiglu] = dequantSumTemp;
+             }
+@@ -2156,7 +2192,13 @@
+     CATLASS_DEVICE
+     void PullRecvExpertRows(Params const& params, int32_t groupIdx, uint32_t prevGroupSum1, int32_t& pingpongIdx)
+     {
+-        for (int32_t dstEpIdx = coreIdx; dstEpIdx < params.EP; dstEpIdx += coreNum) {
++        const int32_t lane = GroupExpertReceives(params) ? (groupIdx % 5) * 16 : 0;
++        // The strided loop also covers launches with fewer than 32 vector cores.
++        for (int32_t dstEpIdx = static_cast<int32_t>(coreIdx) - lane;
++             dstEpIdx < params.EP; dstEpIdx += static_cast<int32_t>(coreNum)) {
++            if (dstEpIdx < 0) {
++                continue;
++            }
+             if (IsRankMasked(dstEpIdx)) {
+                 continue;
+             }
+@@ -2232,7 +2274,7 @@
+                 nextGroupBase += currentM;
+                 // Activation uses the clipped prefix; dispatch keeps the full row offset.
+                 if constexpr (std::is_same_v<ElementB, AscendC::int4b_t>) {
+-                    if (!IsActivationBoundary<BatchedDispatch>(params, g)) {
++                    if (!ActivationReady(params, g)) {
+                         continue;
+                     }
+                     dequantSum[++nSyncSwiglu] = static_cast<uint32_t>(min(nextGroupBase, params.maxOutputSize));
+@@ -2269,9 +2311,12 @@
+                 // ----------------------------------------------------------
+                 uint32_t currentM = cumsumMM.GetValue((params.EP - 1) * params.expertPerRank + groupIdx);
+                 PullRecvExpertRows(params, groupIdx, prevGroupSum1, pingpongIdx);
+-                AscendC::SyncAll<true>();
+-                AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(syncgmm1Idx / CROSS_CORE_FLAG_MAX_SET_COUNT);
+-                syncgmm1Idx++;
++                // The last partial group still needs its own ready flag.
++                if (!GroupExpertReceives(params) || (groupIdx % 5) == 4 || groupIdx + 1 == params.expertPerRank) {
++                    AscendC::SyncAll<true>();
++                    AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(syncgmm1Idx / CROSS_CORE_FLAG_MAX_SET_COUNT);
++                    syncgmm1Idx++;
++                }
+
+                 prevGroupSum1 += currentM;
+
+@@ -2438,6 +2483,11 @@
+                 epilogueParams3.blockedRows = params.compactIndexLayout.chunkTokens * params.topK;
+             }
+         }
++        if constexpr (!DedupOn_ && !COMPACT_INDEX_ROUTING && std::is_same_v<ElementB, AscendC::int4b_t>) {
++            if (GroupExpertReceives(params)) {
++                epilogueParams3.blockedStride = params.problemShape.m() * params.topK;
++            }
++        }
+         epilogueParams3.useUbRouteCache = true;
+         epilogueParams3.ubTokenPerExpert = ubTokenPerExpertCache;
+         epilogueParams3.ubPreSumBeforeRank = ubPreSumBeforeRankCache;
+@@ -2581,7 +2631,7 @@
+     CATLASS_DEVICE void RunPostprocess(Params const& params, int64_t chunkIdx, uint32_t dequantSum1,
+                                        uint32_t dequantSum2, bool finishSharedGmm2)
+     {
+-        using ActivationEpilogue = typename Epilogue::Block::SelectPostprocess<BlockEpilogue1, EnableBatched>::Type;
++        using ActivationEpilogue = typename Epilogue::Block::SelectPostprocess<BlockEpilogue1, EnableBatched || std::is_same_v<ElementB, AscendC::int4b_t>>::Type;
+         using CombineEpilogue = typename Epilogue::Block::SelectPostprocess<
+             BlockEpilogue3, EnableBatched && std::is_same_v<ElementB, AscendC::int4b_t>>::Type;
+         const int32_t runtimeRank = RuntimeRank(params);
+@@ -2599,6 +2649,9 @@
+         CombineEpilogue blockEpilogue3(resource, epilogueParams3);
+         exceptionDump_.UpdateStage(MC2MegaMoeAdump::Stage::SWIGLU);
+         ActivationEpilogue blockEpilogue1(resource, n);
++        if constexpr (std::is_same_v<ElementB, AscendC::int4b_t>) {
++            blockEpilogue1.EnableWideRows(GroupExpertReceives(params), EnableBatched);
++        }
+         if constexpr (EnableBatched) {
+             if constexpr (std::is_same_v<ElementB, AscendC::int4b_t>) {
+                 blockEpilogue1.EnableEightRows(true);
+@@ -3034,6 +3087,19 @@
+     {
+         MoeTokenUnpermuteTilingData tilingData;
+         MoeTokenUnpermuteTiling(chunkTokens * topK, n2, topK, tilingData, tilingCoreCount);
++        if (GroupExpertReceives(params)) {
++            KernelMoeTokenUnpermute<ElementD2, int32_t, ElementTopkWeights, true, L1TileShape::N,
++                                    true>
++                kernelMoeTokenUnpermuteOp;
++            kernelMoeTokenUnpermuteOp.Init(
++                shmem() + peermemInfo.offsetD, GetBatchExpandedRowIdx(params, tokenBase / GetPermuteChunk(params)),
++                reinterpret_cast<GM_ADDR>(reinterpret_cast<__gm__ ElementTopkWeights*>(params.probs) + tokenBase * topK),
++                reinterpret_cast<GM_ADDR>(params.ptrOutput + tokenBase * hidden), &tilingData, useAllCores,
++                workspaceInfo.ptrSharedResult, params.sharedExpertNum, params.ptrXActiveMask, bs, tokenBase,
++                bs * topK);
++            kernelMoeTokenUnpermuteOp.Process();
++            return;
++        }
+         KernelMoeTokenUnpermute<ElementD2, int32_t, ElementTopkWeights, true, BLOCKED_OUTPUT_ ? L1TileShape::N : 0,
+                                 true>
+             kernelMoeTokenUnpermuteOp;
+@@ -3109,6 +3175,9 @@
+                     // block_idx + subblockid(0)·blockNum，核数 = coreNum；索引源 = prologue
+                     // 行索引表，反排复用基线 kernel
+                     UnpermuteDedupChunk(params, chunkTokens, n2, topK, tokenBase, hidden);
++                } else if (GroupExpertReceives(params)) {
++                    // V2Set has seen all peer completions. Use the same all-core split as dedup.
++                    UnpermuteRoutedChunk(params, chunkTokens, n2, topK, tokenBase, hidden, bs, coreNum, true);
+                 }
+             } else {
+                 WaitRoutedChunkOutput(params);
+@@ -3118,8 +3187,9 @@
+                     // coreNum）；索引源 = prologue 行索引表，反排复用基线 kernel
+                     UnpermuteDedupChunk(params, chunkTokens, n2, topK, tokenBase, hidden);
+                 } else {
+-                    UnpermuteRoutedChunk(params, chunkTokens, n2, topK, tokenBase, hidden, bs, coreNum / AIV_PER_AIC,
+-                                         false);
++                    const bool allCores = GroupExpertReceives(params);
++                    UnpermuteRoutedChunk(params, chunkTokens, n2, topK, tokenBase, hidden, bs,
++                                         allCores ? coreNum : coreNum / AIV_PER_AIC, allCores);
+                 }
+             }
+         } else {
+@@ -3318,6 +3388,11 @@
+                                          uint32_t groupIdx, uint32_t preSrcExpertSum, uint32_t aivSubCoreIdx,
+                                          int32_t m0, int32_t& syncLoopIdx)
+     {
++        if (GroupExpertReceives(params)) {
++            // Keep the two MSD rows of each token together. At most 32 tokens per vector core.
++            const uint32_t rows = actualBlockShape.m() / MSD_ROWS_PER_TOKEN;
++            m0 = ((rows + 1) / 2) * MSD_ROWS_PER_TOKEN;
++        }
+         int32_t m_rows = (actualBlockShape.m() + m0 - 1) / m0;
+         int32_t aiv_m_rows = m_rows / SUBBLOCK_NUM_PER_AIC;
+         if (aivSubCoreIdx == 1 && aiv_m_rows * SUBBLOCK_NUM_PER_AIC < m_rows) {
+@@ -3493,8 +3568,11 @@
+
+             // 接收侧轮表区：每 (chunk, round) 独立一份 [cumsumMM_r | tokenPerExpert_r | preSumBeforeRank_r]，
+             // 每段内部紧凑排列。普通路径按 64 字节对齐，优化路径按 512 字节对齐，与 host 侧分配一致。
+-            ptrRoundTables = params.ptrWorkspace + workspaceOffset;
+-            workspaceOffset += (UseA3SplitWindows(params) ?
++            // On the short EP16 path the GMM buffers have 512-byte row strides
++            // or multiples thereof. Put them before the variable-length scale
++            // arrays and round tables without increasing the workspace size.
++            const bool matrixFirst = GroupExpertReceives(params) && params.maxOutputSize % 8U == 0;
++            const uint64_t roundBytes = (UseA3SplitWindows(params) ?
+                                     MegaMoeConfig::A3RoundTableSlots(
+                                         bs,
+                                         static_cast<uint64_t>(params.EP) *
+@@ -3502,6 +3580,10 @@
+                                         params.maxOutputSize, params.recvRoundsMax, GetPermuteChunk(params)) :
+                                     static_cast<uint64_t>(numChunks) * params.recvRoundsMax) *
+                                3UL * RoundTableSegmentBytes(params);
++            if (!matrixFirst) {
++                ptrRoundTables = params.ptrWorkspace + workspaceOffset;
++                workspaceOffset += roundBytes;
++            }
+
+             if constexpr (BatchedDispatch) {
+                 uint64_t progressHistogramOffset = 0;
+@@ -3517,14 +3599,16 @@
+                                        MegaMoeConfig::DISPATCH_PROGRESS_STRIDE_BYTES;
+                 }
+             }
+-            ptrPerTokenScale = params.ptrWorkspace + workspaceOffset;
+-            if constexpr (std::is_same_v<ElementB, AscendC::int4b_t> || std::is_same_v<ElementB, int8_t>) {
+-                workspaceOffset += params.maxOutputSize * sizeof(ElementPerTokenScale);
+-            }
++            if (!matrixFirst) {
++                ptrPerTokenScale = params.ptrWorkspace + workspaceOffset;
++                if constexpr (std::is_same_v<ElementB, AscendC::int4b_t> || std::is_same_v<ElementB, int8_t>) {
++                    workspaceOffset += params.maxOutputSize * sizeof(ElementPerTokenScale);
++                }
+
+-            ptrPerTokenScale2 = params.ptrWorkspace + workspaceOffset;
+-            if constexpr (std::is_same_v<ElementB, AscendC::int4b_t> || std::is_same_v<ElementB, int8_t>) {
+-                workspaceOffset += params.maxOutputSize * sizeof(ElementPerTokenScale);
++                ptrPerTokenScale2 = params.ptrWorkspace + workspaceOffset;
++                if constexpr (std::is_same_v<ElementB, AscendC::int4b_t> || std::is_same_v<ElementB, int8_t>) {
++                    workspaceOffset += params.maxOutputSize * sizeof(ElementPerTokenScale);
++                }
+             }
+
+             if constexpr (COMPACT_INDEX_ROUTING) {
+@@ -3568,6 +3652,14 @@
+                     workspaceOffset += params.maxOutputSize * params.gmm1InputExpertSlotWidth * sizeof(ElementA);
+                 }
+             }
++            if (matrixFirst) {
++                ptrRoundTables = params.ptrWorkspace + workspaceOffset;
++                workspaceOffset += roundBytes;
++                ptrPerTokenScale = params.ptrWorkspace + workspaceOffset;
++                workspaceOffset += params.maxOutputSize * sizeof(ElementPerTokenScale);
++                ptrPerTokenScale2 = params.ptrWorkspace + workspaceOffset;
++                workspaceOffset += params.maxOutputSize * sizeof(ElementPerTokenScale);
++            }
+         }
+
+         CATLASS_DEVICE
+--- a/arch22/utils/block_epilogue_w4a8post_pertoken_v2.hpp
++++ b/arch22/utils/block_epilogue_w4a8post_pertoken_v2.hpp
+@@ -95,6 +95,7 @@
+         Layout3D tokenPerExpertLayout;
+         bool useUbRouteCache{false};
+         int32_t ubRouteStride{0};
++        uint32_t blockedStride{0};
+         AscendC::LocalTensor<int32_t> ubTokenPerExpert;
+         AscendC::LocalTensor<int32_t> ubPreSumBeforeRank;
+
+@@ -377,9 +378,13 @@
+             __gm__ void* dstPeermemPtr = params.shmem(params.offsetD, dstEpIdx);
+             gmRemotePeer.SetGlobalBuffer(reinterpret_cast<__gm__ ElementD*>(dstPeermemPtr));
+             MatrixCoord dstOffset{dstOffsetInExpert + dstExpertOffset, blockCoord.n()};
+-            int64_t gmDstOffset = params.layoutC.GetOffset(dstOffset);
++            // Consecutive tokens from this expert/peer now form a contiguous transfer.
++            int64_t gmDstOffset = params.blockedStride ?
++                static_cast<int64_t>(blockCoord.n()) * params.blockedStride +
++                    static_cast<int64_t>(dstOffsetInExpert + dstExpertOffset) * n0 :
++                params.layoutC.GetOffset(dstOffset);
+             auto gmTileD = gmRemotePeer[gmDstOffset];
+-            LayoutC layoutGM2{lenData, actualBlockShape.n(), params.n2};
++            LayoutC layoutGM2{lenData, actualBlockShape.n(), params.blockedStride ? n0 : params.n2};
+             LayoutC layoutUB2{lenData, actualBlockShape.n(), n0};
+             CopyW4A8PeerTile(dstEpIdx, stData, preSrcExpertSum, blockCoord, gmTileD, ubD, tileOffset, layoutGM2,
+                              layoutUB2);
+--- a/arch22/utils/block_mmad_w4a4.hpp
++++ b/arch22/utils/block_mmad_w4a4.hpp
+@@ -227,7 +227,16 @@
+             // Load first matrix B tile from GM to L1
+             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1ListId]);
+             auto layoutTileB = layoutB.GetTileLayout(MakeCoord(kActual, actualShape.n()));
+-            copyGmToL1B(l1BTensorList[l1ListId], gmTileB, L1B_LAYOUT, layoutTileB);
++            if constexpr (std::is_same_v<LayoutB, layout::zN> && L1TileShape::N == 256) {
++                constexpr uint32_t packedTile = L1TileShape::K * L1TileShape::N;
++                AscendC::GlobalTensor<uint8_t> bytes;
++                bytes.SetGlobalBuffer(const_cast<__gm__ uint8_t*>(reinterpret_cast<const __gm__ uint8_t*>(gmBlockB.GetPhyAddr())));
++                AscendC::DataCopy(l1BTensorList[l1ListId].template ReinterpretCast<uint8_t>(),
++                                  bytes[kTileIdx * (packedTile / 2)],
++                                  packedTile / 2);
++            } else {
++                copyGmToL1B(l1BTensorList[l1ListId], gmTileB, L1B_LAYOUT, layoutTileB);
++            }
+             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[l1ListId]);
+
+             // If the number of preload instructions reaches the upper limit, perform an mmad calculation on L1 tile
+@@ -383,7 +392,16 @@
+             if ((kPartIdx == 0) && (nPartIdx == 0)) {
+                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[params.l1ListId]);
+             }
+-            copyL1ToL0B(l0BTile, l1BTile, layoutBInL0, L1B_LAYOUT);
++            if constexpr (std::is_same_v<LayoutB, layout::zN> && L1TileShape::N == 256) {
++                constexpr uint32_t part = L0TileShape::K * L0TileShape::N;
++                AscendC::LoadData2DParams desc{};
++                desc.repeatTimes = part / 1024;
++                desc.srcStride = 1;
++                desc.ifTranspose = false;
++                AscendC::LoadData(l0BTile, l1BTensor[kPartIdx * part], desc);
++            } else {
++                copyL1ToL0B(l0BTile, l1BTile, layoutBInL0, L1B_LAYOUT);
++            }
+             if ((kPartIdx == kPartLoop - 1) && (nPartIdx == nPartLoop - 1)) {
+                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[params.l1ListId]);
+             }
+--- a/arch22/utils/block_epilogue_w4a8post_pertoken_swiglu.hpp
++++ b/arch22/utils/block_epilogue_w4a8post_pertoken_swiglu.hpp
+@@ -50,6 +50,15 @@
+           EnableBatched_, UB_STAGES_,
+           EpilogueAtlasA2W4A8PostPerTokenDequantSwigluQuant<UB_STAGES_, EnableBatched_>::TILE_LENGTH> {
+ public:
++    static constexpr uint32_t WIDE_WIDTH = 1024;
++    static constexpr uint32_t WIDE_ROWS = 3;
++    bool wideRows_ = false;
++    bool regularBatch_ = true;
++    CATLASS_DEVICE void EnableWideRows(bool enabled, bool regularBatch)
++    {
++        wideRows_ = enabled;
++        regularBatch_ = regularBatch;
++    }
+     CATLASS_DEVICE void EnableEightRows(bool enabled)
+     {
+         this->eightRowsEnabled_ = enabled;
+@@ -366,7 +375,8 @@
+             return;
+         }
+         if constexpr (EnableBatched_) {
+-            if (branchLength == REDUCE_BATCH_WIDTH || branchLength == FOUR_ROW_BATCH_WIDTH) {
++            if ((regularBatch_ && (branchLength == REDUCE_BATCH_WIDTH || branchLength == FOUR_ROW_BATCH_WIDTH)) ||
++                (wideRows_ && branchLength == WIDE_WIDTH)) {
+                 if (branchLength == REDUCE_BATCH_WIDTH && this->eightRowsEnabled_ && !this->eightRowConfigured_) {
+                     ConfigureEightRows(resource);
+                 }
+@@ -693,7 +703,8 @@
+         const uint32_t group = GetGroupIndex(sums, offset + row, epr, ep);
+         uint32_t rows = 1;
+         const uint32_t maxRows =
+-            this->batchTileLength_ == BATCH_TILE_LENGTH ? EIGHT_ROW_BATCH_ROWS : FOUR_ROW_BATCH_ROWS;
++            wideRows_ ? WIDE_ROWS :
++            (this->batchTileLength_ == BATCH_TILE_LENGTH ? EIGHT_ROW_BATCH_ROWS : FOUR_ROW_BATCH_ROWS);
+         while (rows < maxRows && row + rows < end && GetGroupIndex(sums, offset + row + rows, epr, ep) == group)
+             ++rows;
+         return rows;
+@@ -750,7 +761,18 @@
+                       "Four-row reduction scratch bound");
+         AscendC::Abs(ubGateFp32, ubActivation, rows * width);
+         AscendC::PipeBarrier<PIPE_V>();
+-        if (width == REDUCE_BATCH_WIDTH) {
++        if (width == WIDE_WIDTH) {
++            static_assert(WIDE_ROWS * WIDE_WIDTH <= TILE_LENGTH, "Wide tile exceeds UB");
++            constexpr uint32_t partials = WIDE_WIDTH / REDUCE_CHUNK_ELEMENTS;
++            static_assert(REDUCE_SCRATCH_OFFSET + WIDE_ROWS * partials <= TILE_LENGTH, "Reduction exceeds UB");
++            AscendC::WholeReduceMax(ubUpFp32[REDUCE_SCRATCH_OFFSET], ubGateFp32, REDUCE_CHUNK_ELEMENTS,
++                                    rows * partials, 1, 1, REDUCE_CHUNK_STRIDE,
++                                    AscendC::ReduceOrder::ORDER_ONLY_VALUE);
++            AscendC::PipeBarrier<PIPE_V>();
++            AscendC::WholeReduceMax(ubUpFp32, ubUpFp32[REDUCE_SCRATCH_OFFSET], partials, rows, 1, 1,
++                                    partials / REDUCE_RESULT_STRIDE, AscendC::ReduceOrder::ORDER_ONLY_VALUE);
++            AscendC::PipeBarrier<PIPE_V>();
++        } else if (width == REDUCE_BATCH_WIDTH) {
+             // Eight 64-element partial maxima per token, then one maximum per token.
+             AscendC::WholeReduceMax(ubUpFp32[REDUCE_SCRATCH_OFFSET], ubGateFp32, REDUCE_CHUNK_ELEMENTS,
+                                     rows * REDUCE_PARTIALS_PER_ROW, 1, 1, REDUCE_CHUNK_STRIDE,
+@@ -775,7 +797,7 @@
+                                    float* quantMultipliers)
+     {
+         for (uint32_t j = 0; j < rows; ++j) {
+-            const float maximum = ubUpFp32.GetValue(width == REDUCE_BATCH_WIDTH ? j : j * REDUCE_RESULT_STRIDE);
++            const float maximum = ubUpFp32.GetValue((width == REDUCE_BATCH_WIDTH || width == WIDE_WIDTH) ? j : j * REDUCE_RESULT_STRIDE);
+             const uint32_t scaleStage = scaleIndex % SCALE_BUFFER_COUNT;
+             if (scaleCount == 0 && scaleIndex >= SCALE_BUFFER_COUNT) {
+                 WaitScaleBuffer(scaleStage);

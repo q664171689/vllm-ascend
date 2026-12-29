@@ -261,6 +261,28 @@ class TestAscendW8A8FusedMoEMethod(TestBase):
         self.assertIs(weight_views[-2], layer.fused_w1_scale_list)
         self.assertIs(weight_views[-1], layer.fused_w2_scale_list)
 
+    @patch("torch_npu.npu_format_cast", new=lambda tensor, fmt: tensor)
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_ep_group")
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_ascend_config")
+    def test_packed_megamoe_eplb_preserves_scales(self, get_config, get_ep):
+        get_config.return_value = SimpleNamespace(enable_packed_megamoe=True, enable_fused_mc2=0)
+        self.quant_method.use_expert_weight_list = True
+        for ep, slots in ((8, 66), (16, 33)):
+            get_ep.return_value = SimpleNamespace(world_size=ep)
+            layer = create_moe_layer(
+                num_experts=slots, hidden_size=32, intermediate_size=32, params_dtype=torch.float32
+            )
+            expected = []
+            for param in (layer.w13_weight_scale, layer.w2_weight_scale):
+                param.uniform_()
+                expected.append(param.flatten(1).clone())
+            self.quant_method.process_weights_after_loading(layer)
+            views = self.quant_method.get_eplb_weight_views(layer)
+            for actual, reference in zip(views[-2:], expected):
+                scales = torch.stack(actual)
+                self.assertEqual(scales.dtype, torch.int64)
+                self.assertTrue(torch.equal(scales.to(torch.int32).view(torch.float32), reference))
+
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.use_cann_megamoe", return_value=True)
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_ascend_config")
@@ -274,7 +296,7 @@ class TestAscendW8A8FusedMoEMethod(TestBase):
         layer = create_moe_layer(
             num_experts=self.num_experts, hidden_size=self.hidden_size, intermediate_size=self.intermediate_size
         )
-        with patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.maybe_trans_nz", side_effect=lambda x: x):
+        with patch("torch_npu.npu_format_cast", side_effect=lambda tensor, fmt: tensor):
             self.quant_method.process_weights_after_loading(layer)
 
         # Per-expert MegaMoe lists are built from the fused int64 scales.
@@ -300,7 +322,7 @@ class TestAscendW8A8FusedMoEMethod(TestBase):
             num_experts=self.num_experts, hidden_size=self.hidden_size, intermediate_size=self.intermediate_size
         )
         layer.activation = "swigluoai_uninterleave"
-        with patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.maybe_trans_nz", side_effect=lambda x: x):
+        with patch("torch_npu.npu_format_cast", side_effect=lambda tensor, fmt: tensor):
             self.quant_method.process_weights_after_loading(layer)
 
         # The non-fused activation path still consumes the fp32 scale copy.

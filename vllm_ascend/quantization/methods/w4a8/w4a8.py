@@ -21,10 +21,12 @@ import numpy as np
 import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.utils import replace_parameter
 
+from vllm_ascend import envs
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, draft_megamoe_requires_mxfp, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
@@ -43,6 +45,17 @@ from vllm_ascend.utils import (
 
 from ..base import AscendLinearScheme, AscendMoEScheme, PreparedLinearInput, QuantType
 from ..registry import register_scheme
+from .pack_mega import local_expert_count, pack_expert, verify_packed_kernel
+
+
+def _pack_routed_experts(weight, shape):
+    if tuple(weight.shape) != shape or weight.dtype != torch.int8:
+        raise ValueError(f"Unsupported MegaMoE shape or dtype: {weight.shape}, {weight.dtype}")
+    raw = weight.detach().cpu().contiguous().numpy()
+    for expert in raw:
+        expert[:] = pack_expert(expert)
+    weight.copy_(torch.from_numpy(raw))
+
 
 ACL_FORMAT_FRACTAL_NZ_C0_16 = 50
 _MODELSLIM_SCALE_BIAS_PARTITIONS = 16
@@ -234,6 +247,8 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
         moe_comm_method = _EXTRA_CTX.moe_comm_method
+        if getattr(layer, "packed_megamoe_weights", False) and not getattr(moe_comm_method, "packed_megamoe", False):
+            raise RuntimeError("Refusing standard GMM with packed W4A8 experts")
         return moe_comm_method.fused_experts(
             fused_experts_input=build_fused_experts_input(
                 hidden_states=x,
@@ -329,6 +344,15 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             self.process_weights_after_loading_compressed_tensors(layer)
         else:
             self.process_weights_after_loading_modelslim(layer)
+        use_mega_moe = not draft_megamoe_requires_mxfp() and use_cann_megamoe(get_current_vllm_config())
+        if use_mega_moe and getattr(get_ascend_config(), "enable_packed_megamoe", False) is True:
+            if not self.use_expert_weight_list:
+                raise RuntimeError("Expected CANN MegaMoE with dynamic EPLB expert lists")
+            verify_packed_kernel(envs.ASCEND_OPP_PATH)
+            slots = local_expert_count(get_ep_group().world_size)
+            _pack_routed_experts(layer.w13_weight.data, (slots, 4096, 1024))
+            _pack_routed_experts(layer.w2_weight.data, (slots, 1024, 2048))
+            layer.packed_megamoe_weights = True
         # The W4A8 MoE kernels require NZ, including in batch-invariant mode.
         # Keep this operator requirement local; other weights retain their policy.
         layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, ACL_FORMAT_FRACTAL_NZ)
@@ -341,7 +365,6 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             "w13_scale_bias",
             "w2_scale_bias",
         )
-        use_mega_moe = not draft_megamoe_requires_mxfp() and use_cann_megamoe(get_current_vllm_config())
         if self.use_expert_weight_list:
             for tensor_name in tensor_names:
                 tensor = getattr(layer, tensor_name)

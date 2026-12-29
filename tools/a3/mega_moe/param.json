@@ -1,0 +1,369 @@
+{
+  "op_type": "MegaMoe",
+  "op_list": [
+    {
+      "bin_filename": "MegaMoe_0571806af2505f97714a1e388fa82aba",
+      "inputs": [
+        {
+          "name": "context",
+          "index": 0,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "x",
+          "index": 1,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "topk_ids",
+          "index": 2,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "topk_weights",
+          "index": 3,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        [
+          {
+            "name": "weight1",
+            "index": 4,
+            "dtype": "int4",
+            "format": "FRACTAL_NZ",
+            "paramType": "dynamic",
+            "shape": [
+              -2
+            ],
+            "format_match_mode": "FormatAgnostic"
+          }
+        ],
+        [
+          {
+            "name": "weight2",
+            "index": 5,
+            "dtype": "int4",
+            "format": "FRACTAL_NZ",
+            "paramType": "dynamic",
+            "shape": [
+              -2
+            ],
+            "format_match_mode": "FormatAgnostic"
+          }
+        ],
+        [
+          {
+            "name": "weight_scales1",
+            "index": 6,
+            "dtype": "uint64",
+            "format": "ND",
+            "paramType": "dynamic",
+            "shape": [
+              -2
+            ],
+            "format_match_mode": "FormatAgnostic"
+          }
+        ],
+        [
+          {
+            "name": "weight_scales2",
+            "index": 7,
+            "dtype": "uint64",
+            "format": "ND",
+            "paramType": "dynamic",
+            "shape": [
+              -2
+            ],
+            "format_match_mode": "FormatAgnostic"
+          }
+        ],
+        [
+          {
+            "name": "bias1",
+            "index": 8,
+            "dtype": "float32",
+            "format": "ND",
+            "paramType": "dynamic",
+            "shape": [
+              -2
+            ],
+            "format_match_mode": "FormatAgnostic"
+          }
+        ],
+        [
+          {
+            "name": "bias2",
+            "index": 9,
+            "dtype": "float32",
+            "format": "ND",
+            "paramType": "dynamic",
+            "shape": [
+              -2
+            ],
+            "format_match_mode": "FormatAgnostic"
+          }
+        ],
+        {
+          "name": "x_active_mask",
+          "index": 10,
+          "dtype": "int8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "scales",
+          "index": 11,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        [
+          {
+            "name": "shared_weight1",
+            "index": 12,
+            "dtype": "int4",
+            "format": "FRACTAL_NZ",
+            "paramType": "dynamic",
+            "shape": [
+              -2
+            ],
+            "format_match_mode": "FormatAgnostic"
+          }
+        ],
+        [
+          {
+            "name": "shared_weight2",
+            "index": 13,
+            "dtype": "int4",
+            "format": "FRACTAL_NZ",
+            "paramType": "dynamic",
+            "shape": [
+              -2
+            ],
+            "format_match_mode": "FormatAgnostic"
+          }
+        ],
+        [
+          {
+            "name": "shared_weight_scales1",
+            "index": 14,
+            "dtype": "uint64",
+            "format": "ND",
+            "paramType": "dynamic",
+            "shape": [
+              -2
+            ],
+            "format_match_mode": "FormatAgnostic"
+          }
+        ],
+        [
+          {
+            "name": "shared_weight_scales2",
+            "index": 15,
+            "dtype": "uint64",
+            "format": "ND",
+            "paramType": "dynamic",
+            "shape": [
+              -2
+            ],
+            "format_match_mode": "FormatAgnostic"
+          }
+        ],
+        [
+          {
+            "name": "shared_bias1",
+            "index": 16,
+            "dtype": "float32",
+            "format": "ND",
+            "paramType": "dynamic",
+            "shape": [
+              -2
+            ],
+            "format_match_mode": "FormatAgnostic"
+          }
+        ],
+        [
+          {
+            "name": "shared_bias2",
+            "index": 17,
+            "dtype": "float32",
+            "format": "ND",
+            "paramType": "dynamic",
+            "shape": [
+              -2
+            ],
+            "format_match_mode": "FormatAgnostic"
+          }
+        ],
+        {
+          "name": "mask_buffer",
+          "index": 18,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "y",
+          "index": 0,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "expert_token_nums",
+          "index": 1,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "moe_expert_num",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "ep_world_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "ccl_buffer_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "max_recv_token_num",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "dispatch_quant_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "dispatch_quant_out_dtype",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "shared_expert_quant_out_dtype",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "combine_quant_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "comm_alg",
+          "dtype": "str",
+          "value": ""
+        },
+        {
+          "name": "num_max_tokens_per_rank",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "activation",
+          "dtype": "str",
+          "value": ""
+        },
+        {
+          "name": "activation_params",
+          "dtype": "list_float",
+          "value": []
+        },
+        {
+          "name": "activation_out_dtype",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "transpose_weight1",
+          "dtype": "bool",
+          "value": false
+        },
+        {
+          "name": "transpose_weight2",
+          "dtype": "bool",
+          "value": false
+        },
+        {
+          "name": "weight1_interleave",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "topo_type",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "rank_num_per_server",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "topk_weights_type",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "combine_comm_mode",
+          "dtype": "int",
+          "value": 0
+        }
+      ]
+    }
+  ]
+}

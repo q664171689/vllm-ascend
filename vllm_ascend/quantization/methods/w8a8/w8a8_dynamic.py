@@ -20,6 +20,7 @@ from typing import Any
 import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
+from vllm.distributed import get_ep_group
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation, as_quantized_activation
@@ -52,6 +53,7 @@ from ..base import (
     WeightSwitchGatherSpec,
 )
 from ..registry import register_scheme
+from ..w4a8.pack_mega import local_expert_count
 
 
 def scale_from_float_to_int64(scale):
@@ -309,7 +311,14 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
         layer.w2_weight_scale.data = flatten_expert_dims(layer.w2_weight_scale.data)
         layer.w2_weight_offset.data = layer.w2_weight_offset.data.view(layer.w2_weight_offset.data.shape[0], -1)
 
-        if get_ascend_config().enable_fused_mc2 == 1:
+        cfg = get_ascend_config()
+        packed = getattr(cfg, "enable_packed_megamoe", False) is True
+        use_fused_scales = packed or cfg.enable_fused_mc2 == 1
+        if packed:
+            if not self.use_expert_weight_list:
+                raise ValueError("Packed MegaMoE requires dynamic EPLB expert lists")
+            slots = local_expert_count(get_ep_group().world_size)
+        if use_fused_scales:
             layer.fused_w1_scale = scale_from_float_to_int64(layer.w13_weight_scale.data)
             layer.fused_w2_scale = scale_from_float_to_int64(layer.w2_weight_scale.data)
             layer.fused_w1_scale_bias = [torch.tensor([], dtype=torch.float32)]
@@ -322,7 +331,7 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
                 weight.clone() for weight in layer.w13_weight_scale_fp32.data.unbind(dim=0)
             ]
             layer.w2_weight_scale_list = [weight.clone() for weight in layer.w2_weight_scale.data.unbind(dim=0)]
-            if get_ascend_config().enable_fused_mc2 == 1:
+            if use_fused_scales:
                 layer.fused_w1_scale_list = [
                     weight.clone()
                     for weight in layer.fused_w1_scale.view(len(layer.w13_weight_list), -1).data.unbind(dim=0)
@@ -336,7 +345,11 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
             del layer.w13_weight_scale
             del layer.w13_weight_scale_fp32
             del layer.w2_weight_scale
-            if get_ascend_config().enable_fused_mc2 == 1:
+            if use_fused_scales:
+                if packed:
+                    for scales in (layer.fused_w1_scale_list, layer.fused_w2_scale_list):
+                        if len(scales) != slots or any(scale.dtype != torch.int64 for scale in scales):
+                            raise ValueError("Unsupported mixed-precision expert layout")
                 del layer.fused_w1_scale
                 del layer.fused_w2_scale
             torch.npu.empty_cache()
@@ -373,7 +386,10 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
         """Normalized weight payload for the FUSED_MC2 comm path."""
         activation = getattr(layer, "activation", "silu")
         act_name = getattr(activation, "value", activation)
-        is_fused_mc2 = _EXTRA_CTX.moe_comm_type == MoECommType.FUSED_MC2 and get_ascend_config().enable_fused_mc2 == 1
+        is_fused_mc2 = _EXTRA_CTX.moe_comm_type == MoECommType.FUSED_MC2 and (
+            getattr(get_ascend_config(), "enable_packed_megamoe", False) is True
+            or get_ascend_config().enable_fused_mc2 == 1
+        )
         # dispatch_ffn_combine does not support SwiGLU-OAI fused scales.
         # MegaMoe can still consume the per-expert NZ weight/scale lists.
         fused_scale_flag = is_fused_mc2 and act_name != "swigluoai_uninterleave"
