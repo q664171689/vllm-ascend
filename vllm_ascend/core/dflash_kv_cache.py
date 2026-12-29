@@ -98,6 +98,13 @@ def get_dflash_pools(config: VllmConfig, groups: list[KVCacheGroup]) -> list[lis
     return pools if len(pools) > 1 else None
 
 
+_MEGA_GDN_SLOT_ALIGNMENT = 32
+# The FP32 checkpoint is read in 128-element rows. Align successive pages
+# to a full row to avoid split reads on the 397B TP2 verify path.
+_GDN_CHECKPOINT_SHAPE = (32, 128, 128)
+_GDN_ROW_BYTES = _GDN_CHECKPOINT_SHAPE[-1] * torch.float32.itemsize
+
+
 def _target_alignment(spec: KVCacheSpec) -> int:
     if isinstance(spec, MambaSpec):
         # v0.35 aligns states, newer vLLM aligns individual components.
@@ -152,7 +159,19 @@ def compact_dflash_pages(config: VllmConfig, groups: list[KVCacheGroup]) -> list
     if not targets:
         return groups
     pages = {s.page_size_bytes for group in groups for s in group.kv_cache_specs.values()}
-    target_bytes = round_up(max(s.real_page_size_bytes for s in targets), lcm(*map(_target_alignment, targets)))
+    alignment = lcm(*map(_target_alignment, targets))
+    # MegaGdnDecode reads each strided cache component in 32-byte blocks.
+    if getattr(config, "additional_config", {}).get("enable_mega_gdn_decode", False):
+        alignment = lcm(alignment, _MEGA_GDN_SLOT_ALIGNMENT)
+        if any(
+            isinstance(spec, MambaSpec)
+            and len(spec.shapes) >= 2
+            and spec.shapes[1] == _GDN_CHECKPOINT_SHAPE
+            and spec.dtypes[1] == torch.float32
+            for spec in targets
+        ):
+            alignment = lcm(alignment, _GDN_ROW_BYTES)
+    target_bytes = round_up(max(s.real_page_size_bytes for s in targets), alignment)
     if len(pages) != 1 or target_bytes >= pages.pop():
         return groups
 

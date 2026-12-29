@@ -16,6 +16,7 @@ from vllm_ascend.worker.v2.model_states.mamba_hybrid import _partition_gdn_group
 def make_builder():
     builder = AscendGDNRecoverSSMMetadataBuilder.__new__(AscendGDNRecoverSSMMetadataBuilder)
     builder.layer_names = []
+    builder._checkpoint_indices = torch.full((4,), -99, dtype=torch.int32)
     builder.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
     builder._context = SimpleNamespace(layer_caches=[])
     builder.spec_state_indices_tensor = torch.full((4, 8), -99, dtype=torch.int32)
@@ -32,6 +33,7 @@ def make_leader():
     conv = GDNSpecCausalConv1dMetadata(loc, ids[:, 0], torch.ones(3, dtype=torch.int32))
     commit = AscendGDNRecoverSSMCommitMetadata(ids, loc, None, ids, loc[:2], 128)
     return SimpleNamespace(
+        mega_decode_page_ids=None,
         num_decodes=0,
         num_prefills=0,
         num_spec_decodes=2,
@@ -41,8 +43,11 @@ def make_leader():
     )
 
 
-def test_rebind_and_replay_with_padding():
+@pytest.mark.parametrize("mega", [False, True])
+def test_rebind_and_replay_with_padding(mega):
     leader = make_leader()
+    if mega:
+        leader.mega_decode_page_ids = leader.spec_state_indices_tensor[:2, 0]
     builders = [make_builder(), make_builder()]
     updater = GDNGraphStateUpdater()
     captured = []
@@ -64,6 +69,15 @@ def test_rebind_and_replay_with_padding():
             ]
             assert result.spec_decode_metadata.spec_causal_conv1d.cache_indices.tolist() == expected
             assert result.recoverssm_commit.state_indices[:, 0].tolist() == expected
+            if mega:
+                # Re-read the views retained by the graph before this step.
+                pages = result.mega_decode_page_ids
+                assert pages.is_contiguous() and pages.tolist() == expected[:2]
+                assert pages.data_ptr() == result.recoverssm_commit.state_indices.data_ptr()
+                assert pages.data_ptr() != leader.mega_decode_page_ids.data_ptr()
+                assert builders[idx]._checkpoint_indices[-1] == -99
+            else:
+                assert result.mega_decode_page_ids is None
             assert builders[idx].spec_state_indices_tensor[-1].tolist() == [-99] * 8
         assert leader.spec_decode_metadata.spec_causal_conv1d.cache_indices.tolist() == [15, 16, 0]
 

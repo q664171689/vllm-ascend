@@ -74,6 +74,7 @@ class _OutputProjection(nn.Module):
 
 class _GDNForwardWrapper(nn.Module):
     forward = AscendGatedDeltaNetAttention.forward
+    _forward_native = AscendGatedDeltaNetAttention._forward_native
     _forward_core = AscendGatedDeltaNetAttention._forward_core
     _split_ba_for_tp = AscendGatedDeltaNetAttention._split_ba_for_tp
 

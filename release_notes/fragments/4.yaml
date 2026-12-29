@@ -1,0 +1,7 @@
+pr: 4
+entries:
+  - category: feature
+    text: >-
+      Qwen3.5-397B users running DFlash with RecoverSSM at TP2 on A3 can
+      install the matching FlashInfer Ascend package and set
+      `enable_mega_gdn_decode=true` to fuse speculative GDN decoding.
